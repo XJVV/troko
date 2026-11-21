@@ -16,3 +16,9 @@
 1. Reemplazar las herramientas dummy de `chat_voz_rapido.py` por una sesión cliente MCP (`mcp.client.stdio`) conectada a `../mcp-vitaos` para exponer las 8 herramientas reales de VitaOS.
 2. Implementar el flujo de confirmación verbal antes de ejecutar `confirm_study_record` / `discard_study_record`.
 3. Modularizar el prototipo en paquetes limpios dentro de `troko-agent/src/`.
+
+## 4. Trampas conocidas y restricciones de diseño para la Fase 2
+* **Dependencias RPM en Fedora:** Además de `python3.12`, `python3.12-devel` y `gcc-c++`, el sistema requiere `portaudio-devel` para que `sounddevice` funcione.
+* **Control de turno Half-Duplex (sin eco):** El bucle actual (`grabar_turno()` -> `whisper` -> `gemini` -> `hablar()` bloqueante) evita que el micrófono capture la propia voz de Troko por los altavoces. Mantener este bloqueo síncrono durante la reproducción de `pw-play` (no usar captura asíncrona en paralelo sin cancelación de eco AEC).
+* **Puente `mcp` (`stdio`) -> `google-genai`:** El paquete `mcp` (`pip install mcp`) debe instalarse en `troko-agent/.venv`. Al conectar por `stdio_client` con `../mcp-vitaos/.venv/bin/python`, las herramientas MCP deben mapearse a `types.FunctionDeclaration` para `google-genai`, y el streaming debe interceptar `function_calls` antes de pasar texto a Piper.
+* **Dependencia de Obsidian activo:** `mcp-vitaos` requiere que Obsidian esté abierto con el plugin *Local REST API* escuchando (HTTPS local con verificación SSL desactivada según `01_mcp_vitaos.md`). Si Obsidian está cerrado al invocar una herramienta, el agente debe capturar el error de conexión y notificarlo por voz sin cerrar el bucle.
