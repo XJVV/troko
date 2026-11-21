@@ -1,0 +1,70 @@
+import httpx
+import pytest
+import respx
+
+from mcp_vitaos.models.common import ObsidianAPIError
+from mcp_vitaos.obsidian_client import ObsidianClient
+
+
+@pytest.mark.asyncio
+async def test_get_status_success(
+    mock_client: tuple[ObsidianClient, respx.MockRouter],
+) -> None:
+    client, respx_mock = mock_client
+    respx_mock.get("/").mock(
+        return_value=httpx.Response(200, json={"status": "OK", "authenticated": True})
+    )
+
+    status = await client.get_status()
+    assert status["status"] == "OK"
+    assert status["authenticated"] is True
+
+
+@pytest.mark.asyncio
+async def test_get_status_error(
+    mock_client: tuple[ObsidianClient, respx.MockRouter],
+) -> None:
+    client, respx_mock = mock_client
+    respx_mock.get("/").mock(return_value=httpx.Response(500, text="Internal Server Error"))
+
+    with pytest.raises(ObsidianAPIError) as exc_info:
+        await client.get_status()
+    assert exc_info.value.status_code == 500
+
+
+@pytest.mark.asyncio
+async def test_list_directory_dict_format(
+    mock_client: tuple[ObsidianClient, respx.MockRouter],
+) -> None:
+    client, respx_mock = mock_client
+    respx_mock.get("/vault/01%20Inbox/").mock(
+        return_value=httpx.Response(200, json={"files": ["Inbox - Test.md", "Subfolder/"]})
+    )
+
+    items = await client.list_directory("01 Inbox")
+    assert len(items) == 2
+    assert items[0] == {"name": "Inbox - Test.md", "type": "file"}
+    assert items[1] == {"name": "Subfolder", "type": "folder"}
+
+
+@pytest.mark.asyncio
+async def test_search_jsonlogic(
+    mock_client: tuple[ObsidianClient, respx.MockRouter],
+) -> None:
+    client, respx_mock = mock_client
+    respx_mock.post("/search/").mock(
+        return_value=httpx.Response(200, json=[{"filename": "03 Projects/Project - Test.md"}])
+    )
+
+    res = await client.search_jsonlogic({"==": [{"var": "frontmatter.type"}, "project"]})
+    assert len(res) == 1
+    assert res[0]["filename"] == "03 Projects/Project - Test.md"
+
+
+@pytest.mark.asyncio
+async def test_client_context_manager(base_url: str, api_key: str) -> None:
+    with respx.mock(base_url=base_url) as respx_mock:
+        respx_mock.get("/").mock(return_value=httpx.Response(200, json={"status": "OK"}))
+        async with ObsidianClient(base_url=base_url, api_key=api_key) as client:
+            status = await client.get_status()
+            assert status["status"] == "OK"
