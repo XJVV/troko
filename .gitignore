@@ -1,0 +1,5 @@
+VitaOS/
+.obsidian/
+.env
+__pycache__/
+.venv/
