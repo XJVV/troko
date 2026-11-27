@@ -22,3 +22,12 @@
 * **Control de turno Half-Duplex (sin eco):** El bucle actual (`grabar_turno()` -> `whisper` -> `gemini` -> `hablar()` bloqueante) evita que el micrófono capture la propia voz de Troko por los altavoces. Mantener este bloqueo síncrono durante la reproducción de `pw-play` (no usar captura asíncrona en paralelo sin cancelación de eco AEC).
 * **Puente `mcp` (`stdio`) -> `google-genai`:** El paquete `mcp` (`pip install mcp`) debe instalarse en `troko-agent/.venv`. Al conectar por `stdio_client` con `../mcp-vitaos/.venv/bin/python`, las herramientas MCP deben mapearse a `types.FunctionDeclaration` para `google-genai`, y el streaming debe interceptar `function_calls` antes de pasar texto a Piper.
 * **Dependencia de Obsidian activo:** `mcp-vitaos` requiere que Obsidian esté abierto con el plugin *Local REST API* escuchando (HTTPS local con verificación SSL desactivada según `01_mcp_vitaos.md`). Si Obsidian está cerrado al invocar una herramienta, el agente debe capturar el error de conexión y notificarlo por voz sin cerrar el bucle.
+
+## 5. Puente MCP validado (`test_mcp_bridge.py`)
+* **SDK instalado:** `mcp` v2.3.0 instalado en `troko-agent/.venv` (Python 3.12).
+* **Invocación probada por `stdio_client`:**
+  * `command`: `../mcp-vitaos/.venv/bin/python`
+  * `args`: `["-m", "mcp_vitaos.server"]`
+  * `cwd`: `../mcp-vitaos`
+  * `env`: copia del entorno con `PYTHONPATH="../mcp-vitaos/src"`.
+* **Resultado:** Conexión inicializada con éxito y listado verificado de las 8 herramientas reales de `mcp-vitaos`.
