@@ -171,3 +171,53 @@ class TestMcpServers:
 
         with pytest.raises(ConfigError, match="repetido"):
             sample_settings.load_mcp_servers()
+
+
+class TestLlmCascadeSettings:
+    def test_groq_is_off_unless_a_key_is_configured(self, sample_settings: Settings) -> None:
+        assert Settings(_env_file=None, gemini_api_key="k").groq_api_key is None
+        assert sample_settings.max_history_messages == 16
+        assert sample_settings.groq_timeout == 20.0
+
+    def test_cascade_can_be_overridden_from_the_environment_as_json(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("GROQ_API_KEY", "gsk_x")
+        monkeypatch.setenv("LLM_CASCADE", '["groq:openai/gpt-oss-120b", "gemma-4-31b-it"]')
+        settings = Settings(_env_file=None, gemini_api_key="k")
+
+        assert [c.key for c in settings.resolve_llm_cascade()] == [
+            "groq:openai/gpt-oss-120b",
+            "google:gemma-4-31b-it",  # a bare model name means Google
+        ]
+
+
+class TestShippedServersJson:
+    def test_lists_vitaos_and_pc_with_paths_relative_to_the_file(
+        self, sample_settings: Settings
+    ) -> None:
+        shipped = Path(__file__).resolve().parent.parent / "servers.json"
+        sample_settings.mcp_servers_file = shipped
+
+        vitaos, pc = sample_settings.load_mcp_servers()
+
+        assert (vitaos.name, pc.name) == ("vitaos", "pc")
+        assert pc.module == "mcp_pc_control.server"
+        assert pc.venv == shipped.parent.parent / "mcp-pc-control/.venv/bin/python"
+        assert pc.cwd == shipped.parent.parent / "mcp-pc-control"
+        assert pc.enabled is True
+
+
+class TestSystemPromptForPcControl:
+    def test_requires_confirmation_before_applying_an_organize_plan(
+        self, sample_settings: Settings
+    ) -> None:
+        prompt = sample_settings.system_prompt
+        assert "propose_organize" in prompt
+        assert "no ejecutes apply_organize ni discard_organize por tu cuenta" in prompt
+
+    def test_tells_the_model_to_open_obsidian_when_vitaos_cannot_reach_it(
+        self, sample_settings: Settings
+    ) -> None:
+        assert "open_app" in sample_settings.system_prompt
+        assert "No confirmes ni descartes por tu cuenta" in sample_settings.system_prompt

@@ -41,14 +41,28 @@ def _startup_greeting(failed_servers: Mapping[str, str]) -> str:
     return f"Listo Julio, pero no pude iniciar {who}. ¿Qué necesitas?"
 
 
+def _cascade_summary(settings: Settings) -> str:
+    """Human-readable summary of active providers in the LLM cascade."""
+    candidates = settings.resolve_llm_cascade()
+    google_count = sum(1 for c in candidates if c.provider == "google")
+    groq_count = sum(1 for c in candidates if c.provider == "groq")
+    parts: list[str] = []
+    if google_count:
+        parts.append(f"{google_count} en Google AI Studio")
+    if groq_count:
+        parts.append(f"{groq_count} en Groq")
+    return " + ".join(parts)
+
+
 # ── main loop ───────────────────────────────────────────────────────────
 
 
 async def run(*, text_mode: bool = False) -> None:
     """Initialise audio/MCP/LLM pipelines and execute the turn loop."""
     settings = Settings()
-    # Built before the audio models load so a broken servers.json fails fast.
+    # Built before the audio models load so broken configs fail fast.
     bridge = MCPBridge(settings)
+    agent = TrokoAgent(settings, bridge)
 
     # --- Audio (lazy — skipped in text mode) ----------------------------
     audio = None
@@ -59,14 +73,12 @@ async def run(*, text_mode: bool = False) -> None:
         audio = AudioPipeline(settings)
         print("    ✓ Whisper y Piper cargados en RAM")
 
-    # --- MCP + Gemini ---------------------------------------------------
-    agent = TrokoAgent(settings, bridge)
-
+    # --- MCP + LLM Cascade ----------------------------------------------
     try:
         step = "2/3" if not text_mode else "1/2"
-        print(f"{step} Conectando servidores MCP + Gemini...")
+        print(f"{step} Conectando servidores MCP + cascada LLM...")
         await agent.initialize()
-        print("    ✓ Herramientas MCP mapeadas a Gemini")
+        print(f"    ✓ Herramientas MCP mapeadas ({_cascade_summary(settings)})")
         failed_servers = dict(bridge.failed_servers)
         for name, reason in failed_servers.items():
             print(f"    ⚠ {name} no inició: {reason}")

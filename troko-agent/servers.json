@@ -6,6 +6,13 @@
       "module": "mcp_vitaos.server",
       "cwd": "../mcp-vitaos",
       "src": "../mcp-vitaos/src"
+    },
+    {
+      "name": "pc",
+      "venv": "../mcp-pc-control/.venv/bin/python",
+      "module": "mcp_pc_control.server",
+      "cwd": "../mcp-pc-control",
+      "src": "../mcp-pc-control/src"
     }
   ]
 }

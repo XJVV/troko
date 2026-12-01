@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from troko_agent.config import ConfigError
-from troko_agent.main import _startup_greeting, main, run
+from troko_agent.main import _cascade_summary, _startup_greeting, main, run
 
 
 class TestCLIFlags:
@@ -136,3 +136,12 @@ class TestConfigErrorExit:
 
         assert exc_info.value.code == 2
         assert "servers.json roto" in capsys.readouterr().err
+
+
+class TestCascadeSummary:
+    def test_lists_google_models_only_without_a_groq_key(self, sample_settings) -> None:
+        assert _cascade_summary(sample_settings) == "7 en Google AI Studio"
+
+    def test_adds_groq_models_when_a_key_is_configured(self, sample_settings) -> None:
+        sample_settings.groq_api_key = "gsk_x"
+        assert _cascade_summary(sample_settings) == "7 en Google AI Studio + 2 en Groq"

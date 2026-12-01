@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -12,6 +13,59 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class ConfigError(ValueError):
     """Invalid or unreadable Troko configuration (message is shown to the user)."""
+
+
+# Ordered from highest reasoning capability & token efficiency down to emergency
+# high-quota fallback so Troko preserves quality as long as possible at $0 cost.
+DEFAULT_LLM_CASCADE: tuple[str, ...] = (
+    # 1. Google AI Studio — Full Flash pool (4 x 20 = 80 RPD, 250K TPM each)
+    "google:gemini-3.8-flash",
+    "google:gemini-3.6-flash",
+    "google:gemini-3-flash",
+    "google:gemini-4-hydrogen",
+    # 2. Groq — gpt-oss-120b (1,000 RPD, automatic Prompt Caching saves 8K TPM / 200K TPD)
+    "groq:openai/gpt-oss-120b",
+    # 3. Groq — qwen3.8-27b (1,000 RPD, non-reasoning mode, no prompt caching)
+    "groq:qwen/qwen3.8-27b",
+    # 4. Google AI Studio — Flash-Lite pool (2 x 500 = 1,000 RPD, 250K TPM each)
+    "google:gemini-3.5-flash-lite",
+    "google:gemini-3.1-flash-lite",
+    # 5. Google AI Studio — Gemma 4 31B (14,400 RPD emergency parachute)
+    "google:gemma-4-31b-it",
+)
+
+
+class LLMCandidate(BaseModel):
+    """One provider + model entry in Troko's fallback cascade."""
+
+    provider: Literal["google", "groq"]
+    model: str = Field(min_length=1)
+
+    @property
+    def key(self) -> str:
+        return f"{self.provider}:{self.model}"
+
+
+def parse_llm_candidate(spec: str) -> LLMCandidate:
+    """Parse ``"provider:model"`` (or bare ``"model"`` defaulting to Google)."""
+    raw = spec.strip()
+    if not raw:
+        raise ConfigError("Entrada vacía en llm_cascade.")
+    if ":" in raw:
+        provider_raw, model_raw = raw.split(":", 1)
+        provider = provider_raw.strip().lower()
+        model = model_raw.strip()
+    else:
+        provider = "google"
+        model = raw
+
+    if provider not in ("google", "groq"):
+        raise ConfigError(
+            f"Proveedor LLM no soportado en llm_cascade: {provider!r} (usa 'google' o 'groq')."
+        )
+    if not model:
+        raise ConfigError(f"Falta el nombre de modelo en llm_cascade: {spec!r}")
+    return LLMCandidate(provider=provider, model=model)  # type: ignore[arg-type]
 
 
 class MCPServerConfig(BaseModel):
@@ -52,7 +106,7 @@ def _anchor(path: Path, base: Path) -> Path:
 class Settings(BaseSettings):
     """Centralised runtime settings loaded once at startup."""
 
-    # --- Gemini ---------------------------------------------------------
+    # --- Gemini / Google AI Studio --------------------------------------
     gemini_api_key: str
     gemini_model: str = "gemini-3.5-flash"
     gemini_thinking_budget: int = 0
@@ -60,6 +114,15 @@ class Settings(BaseSettings):
     # Total attempts per request (1 = no retry). Retries on transient 503/504
     # are handled in TrokoAgent with a short exponential backoff.
     gemini_attempts: int = 3
+
+    # --- Groq (optional secondary provider, OpenAI-compatible) ----------
+    groq_api_key: str | None = None
+    groq_base_url: str = "https://api.groq.com/openai/v1"
+    groq_timeout: float = 20.0
+
+    # --- LLM Cascade & Conversation Window ------------------------------
+    llm_cascade: list[str] = Field(default_factory=lambda: list(DEFAULT_LLM_CASCADE))
+    max_history_messages: int = 16
 
     # --- Audio ----------------------------------------------------------
     sample_rate: int = 16_000
@@ -101,7 +164,13 @@ class Settings(BaseSettings):
         "(1 a 3 oraciones). NUNCA uses asteriscos, listas ni formato Markdown. "
         "Cuando el sistema ejecute save_study_record y te devuelva un borrador, "
         "lee en voz alta un resumen del borrador y pregunta al usuario si lo "
-        "confirma o lo descarta. No confirmes ni descartes por tu cuenta."
+        "confirma o lo descarta. No confirmes ni descartes por tu cuenta. "
+        "Cuando propose_organize te devuelva un plan, resume en una o dos oraciones "
+        "cuántos archivos moverías y a qué carpetas, y pregunta si lo aplica; "
+        "no ejecutes apply_organize ni discard_organize por tu cuenta. "
+        "Si una herramienta de VitaOS falla porque Obsidian está cerrado, usa open_app "
+        "con obsidian y reintenta. No inventes rutas: si no sabes dónde está algo, "
+        "usa find_files."
     )
 
     # --- Exit keywords --------------------------------------------------
@@ -117,6 +186,35 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
     )
+
+    def resolve_llm_cascade(self) -> list[LLMCandidate]:
+        """Return the ordered, deduplicated list of active LLM candidates."""
+        parsed = [parse_llm_candidate(spec) for spec in self.llm_cascade]
+
+        # If gemini_model was explicitly overridden from the legacy default,
+        # promote it to the head of the cascade so user/.env overrides win.
+        explicit_gemini = self.gemini_model.strip()
+        if explicit_gemini and explicit_gemini != "gemini-3.5-flash":
+            parsed = [LLMCandidate(provider="google", model=explicit_gemini), *parsed]
+
+        has_google = bool(self.gemini_api_key and self.gemini_api_key.strip())
+        has_groq = bool(self.groq_api_key and self.groq_api_key.strip())
+
+        active: list[LLMCandidate] = []
+        seen: set[str] = set()
+        for cand in parsed:
+            if cand.provider == "google" and not has_google:
+                continue
+            if cand.provider == "groq" and not has_groq:
+                continue
+            if cand.key in seen:
+                continue
+            seen.add(cand.key)
+            active.append(cand)
+
+        if not active:
+            raise ConfigError("No hay ningún modelo LLM activo en llm_cascade.")
+        return active
 
     def load_mcp_servers(self) -> list[MCPServerConfig]:
         """Return the MCP servers to launch, validated.

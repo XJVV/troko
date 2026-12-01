@@ -1,150 +1,659 @@
-"""Troko conversational agent — Gemini + Function Calling over MCP."""
+"""Multi-provider LLM orchestration with MCP Function Calling loop."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import math
+import re
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+import httpx
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
 
 if TYPE_CHECKING:
-    from troko_agent.config import Settings
+    from troko_agent.config import LLMCandidate, Settings
     from troko_agent.mcp_bridge import MCPBridge
 
 logger = logging.getLogger(__name__)
 
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL)
+_GROQ_VOICE_GUARDRAIL = (
+    "\n\nRegla estricta de salida: responde siempre en español natural en "
+    "1 a 3 oraciones cortas, sin listas, viñetas ni asteriscos."
+)
+
+# "Please retry in 46.1s" (Google), "try again in 1m26.4s" / "245ms" (Groq), "10h17m5s"
+_RETRY_IN_RE = re.compile(r"(?:retry|try again) in\s+([0-9hms.]+)", re.IGNORECASE)
+_DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)(ms|h|m|s)")
+_DURATION_UNITS = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}
+_LIMIT_ZERO_RE = re.compile(r"limit:\s*0\b")
+# NOTE: the bare word "quota" is deliberately NOT a marker: every Google free-tier 429
+# starts with "You exceeded your current quota", whether the limit is per minute or per day.
+_DAILY_MARKERS = ("perday", "per day", "(rpd)", "(tpd)", "daily")
+
+
+def _parse_retry_delay(message: str) -> float | None:
+    """Seconds suggested by an error message ("retry in 46s"), or None."""
+    match = _RETRY_IN_RE.search(message)
+    if not match:
+        return None
+    total = sum(
+        float(value) * _DURATION_UNITS[unit]
+        for value, unit in _DURATION_PART_RE.findall(match.group(1))
+    )
+    return total or None
+
+
+@dataclass
+class _ToolCall:
+    id: str
+    name: str
+    args: dict[str, Any]
+
+
+@dataclass
+class _ModelReply:
+    text: str | None = None
+    tool_calls: list[_ToolCall] = field(default_factory=list)
+    # Google only: the model's Content exactly as returned. Gemini 3 requires the
+    # thought signatures inside it to be sent back with function calls (else HTTP 400).
+    raw_content: Any = None
+
+
+class _ProviderCallError(Exception):
+    """Normalised error raised by a provider adapter."""
+
+    def __init__(self, status_code: int | None, message: str, *, retry_after: float | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.message = message
+        self.retry_after = retry_after
+
+
+@dataclass(frozen=True)
+class _RateLimit:
+    kind: str  # "minute" | "daily" | "unavailable"
+    retry_after: float | None
+
+
+def _classify_rate_limit(exc: _ProviderCallError) -> _RateLimit:
+    """Tell a per-minute 429 (recovers in seconds) from a daily one (recovers in hours)."""
+    lower = exc.message.lower()
+    retry = exc.retry_after if exc.retry_after is not None else _parse_retry_delay(exc.message)
+    if _LIMIT_ZERO_RE.search(lower):  # "limit: 0" -> this model has no free quota at all
+        return _RateLimit("unavailable", retry)
+    if any(marker in lower for marker in _DAILY_MARKERS) or (retry is not None and retry >= 600):
+        return _RateLimit("daily", retry)
+    return _RateLimit("minute", retry)
+
 
 class TrokoAgent:
-    """Orchestrates Gemini, MCP tool calls, and conversation state."""
+    """Orchestrates the LLM cascade, MCP tool calls, and conversation state."""
 
     _MAX_FC_ITERATIONS = 5
-    _TRANSIENT_CODES = frozenset({503, 504})
+    _TRANSIENT_CODES = frozenset({500, 502, 503, 504})
+    _PERMANENT_SKIP_CODES = frozenset({401, 403, 404})
     _BACKOFF_BASE_SECONDS = 1.0  # waits 1 s, then 2 s, ...
+    _RATE_LIMIT_PAUSE_SECONDS = 2.0  # wait when a per-minute 429 doesn't say how long
+    _RPM_WAIT_MAX_SECONDS = 5.0  # never make the user wait longer than this on one model
+    # How long a candidate is skipped after failing. Time-based (not "forever") so a
+    # long-running Troko picks the preferred models up again once their quota resets.
+    _MINUTE_COOLDOWN = (15.0, 120.0, 60.0)  # (min, max, default) seconds
+    _DAILY_COOLDOWN = (3600.0, 6 * 3600.0)  # (min, max) seconds
+    _UNAVAILABLE_COOLDOWN = 6 * 3600.0
+    _TRANSIENT_COOLDOWN = 30.0
     _UNAVAILABLE_MESSAGE = (
-        "Gemini no está disponible en este momento. Inténtalo de nuevo en unos segundos."
+        "Los modelos no están disponibles en este momento. Inténtalo de nuevo en unos segundos."
     )
+    _QUOTA_EXHAUSTED_MESSAGE = (
+        "Todos los modelos alcanzaron su límite por ahora. Inténtalo de nuevo en un momento."
+    )
+    _GENERIC_ERROR_MESSAGE = "Hubo un error con el modelo. Inténtalo de nuevo."
 
-    def __init__(self, settings: Settings, mcp_bridge: MCPBridge) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        mcp_bridge: MCPBridge,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._settings = settings
         self._bridge = mcp_bridge
+        self._clock = clock
+        self._cascade: list[LLMCandidate] = settings.resolve_llm_cascade()
         self._client: genai.Client | None = None
-        self._chat: Any = None
+        self._http: httpx.AsyncClient | None = None
+        self._tools: list[types.Tool] = []
+        self._initialized = False
+        self._history: list[dict[str, Any]] = []
+        self._cooldown_until: dict[str, float] = {}
+        self._active_candidate_key: str | None = None
+
+    @property
+    def active_model(self) -> str | None:
+        """Identifier (``provider:model``) of the last candidate that responded."""
+        return self._active_candidate_key
+
+    @property
+    def exhausted_models(self) -> frozenset[str]:
+        """``provider:model`` keys currently in cooldown (skipped by the cascade)."""
+        now = self._clock()
+        return frozenset(key for key, until in self._cooldown_until.items() if until > now)
 
     # ── lifecycle ───────────────────────────────────────────────────────
 
     async def initialize(self) -> None:
-        """Connect to MCP, discover tools, and create the Gemini chat."""
-        tools = await self._bridge.connect()
+        """Connect MCP bridge and initialise provider clients."""
+        self._tools = await self._bridge.connect()
+        self._history = []
+        self._cooldown_until = {}
+        self._active_candidate_key = None
 
-        self._client = genai.Client(
-            api_key=self._settings.gemini_api_key,
-            http_options=types.HttpOptions(
-                timeout=self._settings.gemini_timeout,
-                # Retries live in ``_send`` (spoken error, backoff, 503/504 only).
-                # Keep the SDK at one attempt so the two layers don't multiply.
-                retry_options=types.HttpRetryOptions(attempts=1),
-            ),
-        )
-
-        self._chat = self._client.chats.create(
-            model=self._settings.gemini_model,
-            config=types.GenerateContentConfig(
-                tools=tools,
-                thinking_config=types.ThinkingConfig(
-                    thinking_budget=self._settings.gemini_thinking_budget,
+        if any(c.provider == "google" for c in self._cascade):
+            self._client = genai.Client(
+                api_key=self._settings.gemini_api_key,
+                http_options=types.HttpOptions(
+                    timeout=self._settings.gemini_timeout,
+                    # Retries and cascade fallbacks live in TrokoAgent.
+                    retry_options=types.HttpRetryOptions(attempts=1),
                 ),
-                system_instruction=self._settings.system_prompt,
-            ),
-        )
+            )
+
+        if any(c.provider == "groq" for c in self._cascade):
+            self._http = httpx.AsyncClient(
+                base_url=self._settings.groq_base_url,
+                timeout=self._settings.groq_timeout,
+            )
+
+        self._initialized = True
 
     async def shutdown(self) -> None:
-        """Clean up MCP bridge."""
+        """Close HTTP clients and MCP bridge cleanly."""
+        self._initialized = False
+        if self._http is not None:
+            http, self._http = self._http, None
+            await http.aclose()
         await self._bridge.close()
 
     # ── conversation turn ───────────────────────────────────────────────
 
     async def process_turn(self, user_text: str) -> str:
-        """Send *user_text* to Gemini, resolve any tool calls, return text.
+        """Record *user_text*, resolve any MCP tool calls across the cascade, return text."""
+        if not self._initialized:
+            return "Hubo un error con el agente: sesión no inicializada."
 
-        Never raises — errors are returned as speakable strings.
-        """
-        if self._chat is None:
-            return "Hubo un error con Gemini: sesión no inicializada."
+        self._history.append({"role": "user", "content": user_text})
+        # Tool calls made by a non-Google provider carry no Gemini thought signature,
+        # so Gemini 3 models must not take over the rest of this turn.
+        avoid_gemini = False
         try:
-            response = await self._send(user_text)
-            return await self._resolve_function_calls(response)
-        except Exception as exc:  # noqa: BLE001
-            if self._is_transient(exc):
-                return self._UNAVAILABLE_MESSAGE
-            return f"Hubo un error con Gemini: {exc}"
+            for _ in range(self._MAX_FC_ITERATIONS):
+                reply = await self._send_with_cascade(avoid_gemini=avoid_gemini)
 
-    # ── Gemini transport with retries ───────────────────────────────────
+                if reply.tool_calls:
+                    avoid_gemini = avoid_gemini or reply.raw_content is None
+                    self._history.append(
+                        {
+                            "role": "assistant",
+                            "content": reply.text,
+                            "tool_calls": [
+                                {"id": tc.id, "name": tc.name, "args": tc.args}
+                                for tc in reply.tool_calls
+                            ],
+                            "google_content": reply.raw_content,
+                        }
+                    )
+                    for tc in reply.tool_calls:
+                        tool_result = await self._bridge.call_tool(tc.name, tc.args)
+                        self._history.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "name": tc.name,
+                                "content": tool_result,
+                            }
+                        )
+                    continue
 
-    @classmethod
-    def _is_transient(cls, exc: Exception) -> bool:
-        return isinstance(exc, genai_errors.APIError) and exc.code in cls._TRANSIENT_CODES
+                final_text = (reply.text or "").strip()
+                if not final_text:
+                    return "(sin respuesta)"
+                self._history.append({"role": "assistant", "content": final_text})
+                return final_text
 
-    async def _send(self, message: Any) -> Any:
-        """Call ``chat.send_message`` retrying transient 503/504 with backoff.
+            return "Se alcanzó el límite de llamadas a herramientas."
+        except _ProviderCallError as exc:
+            self._close_failed_turn()
+            logger.error("Turno fallido (%s): %s", exc.status_code, exc.message)
+            if exc.status_code == 429:
+                return self._QUOTA_EXHAUSTED_MESSAGE
+            return self._UNAVAILABLE_MESSAGE
+        except Exception:
+            self._close_failed_turn()
+            logger.exception("Error inesperado en el turno")
+            return self._GENERIC_ERROR_MESSAGE  # details go to the log, never to the voice
 
-        Chat history is only recorded after a successful response, so a retry
-        never duplicates the user turn. Tool calls are not re-run: only the
-        Gemini request is repeated.
-        """
+    def _close_failed_turn(self) -> None:
+        """Keep the history well-formed after a turn that failed part-way."""
+        if not self._history:
+            return
+        last_role = self._history[-1]["role"]
+        if last_role == "user":
+            self._history.pop()  # nothing happened: forget the unanswered question
+        elif last_role == "tool":
+            # Tools already ran (e.g. a draft was saved): keep their results so the
+            # model remembers them, and close the exchange so roles stay valid.
+            self._history.append(
+                {"role": "assistant", "content": "(No pude completar la respuesta.)"}
+            )
+
+    # ── cascade routing ─────────────────────────────────────────────────
+
+    def _in_cooldown(self, key: str) -> bool:
+        return self._cooldown_until.get(key, 0.0) > self._clock()
+
+    def _set_cooldown(self, key: str, seconds: float) -> None:
+        self._cooldown_until[key] = math.inf if math.isinf(seconds) else self._clock() + seconds
+
+    async def _send_with_cascade(self, *, avoid_gemini: bool = False) -> _ModelReply:
+        """Try candidates in priority order; any failure moves on to the next one."""
+        last_error: _ProviderCallError | None = None
+
+        for candidate in self._cascade:
+            if self._in_cooldown(candidate.key):
+                continue
+            if (
+                avoid_gemini
+                and candidate.provider == "google"
+                and candidate.model.startswith("gemini-")
+            ):
+                continue
+
+            try:
+                reply = await self._call_with_retries(candidate)
+            except _ProviderCallError as exc:
+                last_error = exc
+                self._register_failure(candidate, exc)
+                continue
+
+            if self._active_candidate_key != candidate.key:
+                if self._active_candidate_key is not None:
+                    logger.warning(
+                        "⚠ %s no disponible; usando %s", self._active_candidate_key, candidate.key
+                    )
+                self._active_candidate_key = candidate.key
+            return reply
+
+        if last_error is not None:
+            raise last_error
+        raise _ProviderCallError(429, "Todos los candidatos de la cascada están en espera.")
+
+    def _register_failure(self, candidate: LLMCandidate, exc: _ProviderCallError) -> None:
+        """Decide how long *candidate* sits out after *exc* (and say so on the console)."""
+        code = exc.status_code
+        if code == 429:
+            limit = _classify_rate_limit(exc)
+            if limit.kind == "unavailable":
+                cooldown, why = self._UNAVAILABLE_COOLDOWN, "sin cuota gratuita (limit: 0)"
+            elif limit.kind == "daily":
+                low, high = self._DAILY_COOLDOWN
+                cooldown = min(max(limit.retry_after or 0.0, low), high)
+                why = "cuota diaria agotada"
+            else:
+                low, high, default = self._MINUTE_COOLDOWN
+                cooldown = min(max(limit.retry_after or default, low), high)
+                why = "límite por minuto"
+            self._set_cooldown(candidate.key, cooldown)
+            logger.warning("⚠ %s en %s; pasa a espera %.0f s", why, candidate.key, cooldown)
+        elif code in self._PERMANENT_SKIP_CODES:
+            self._set_cooldown(candidate.key, math.inf)
+            logger.warning(
+                "⚠ %s no disponible (%s: clave inválida o modelo inexistente); se descarta",
+                candidate.key,
+                code,
+            )
+        elif code in self._TRANSIENT_CODES or code is None:
+            self._set_cooldown(candidate.key, self._TRANSIENT_COOLDOWN)
+            logger.warning("⚠ %s falla (%s); pasa a espera breve", candidate.key, code)
+        else:
+            # e.g. 400: rejected *this* request (malformed tool call, bad schema...).
+            # Skip it for this call only; a later request may be fine.
+            logger.warning("⚠ %s rechazó la petición (%s): %s", candidate.key, code, exc.message)
+
+    async def _call_with_retries(self, candidate: LLMCandidate) -> _ModelReply:
+        """One provider call: transient 5xx backoff + a short wait for per-minute 429s."""
         max_attempts = max(1, self._settings.gemini_attempts)
         attempt = 0
+        waited_for_rate_limit = False
+
         while True:
             attempt += 1
             try:
-                return await asyncio.to_thread(self._chat.send_message, message)
-            except Exception as exc:
-                if not self._is_transient(exc) or attempt >= max_attempts:
-                    raise
-                delay = self._BACKOFF_BASE_SECONDS * 2 ** (attempt - 1)
-                logger.warning(
-                    "Gemini %s (intento %d/%d); reintentando en %.0f s",
-                    exc.code, attempt, max_attempts, delay,
-                )
-                await asyncio.sleep(delay)
+                if candidate.provider == "google":
+                    return await self._call_google(candidate.model)
+                return await self._call_groq(candidate.model)
+            except _ProviderCallError as exc:
+                if exc.status_code in self._TRANSIENT_CODES and attempt < max_attempts:
+                    delay = self._BACKOFF_BASE_SECONDS * 2 ** (attempt - 1)
+                    logger.warning(
+                        "%s devolvió %s (intento %d/%d); reintentando en %.0f s",
+                        candidate.key,
+                        exc.status_code,
+                        attempt,
+                        max_attempts,
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
 
-    # ── Function Calling loop ───────────────────────────────────────────
+                if exc.status_code == 429 and not waited_for_rate_limit:
+                    limit = _classify_rate_limit(exc)
+                    if limit.kind == "minute":
+                        wait = (
+                            self._RATE_LIMIT_PAUSE_SECONDS
+                            if limit.retry_after is None
+                            else limit.retry_after
+                        )
+                        if wait <= self._RPM_WAIT_MAX_SECONDS:
+                            waited_for_rate_limit = True
+                            await asyncio.sleep(wait)
+                            continue
 
-    async def _resolve_function_calls(self, response: Any) -> str:
-        """Resolve function calls until only text remains."""
-        for _ in range(self._MAX_FC_ITERATIONS):
-            function_calls: list[Any] = []
-            text_parts: list[str] = []
+                raise
 
-            for candidate in getattr(response, "candidates", None) or []:
-                content = getattr(candidate, "content", None)
-                parts = getattr(content, "parts", None) or []
-                for part in parts:
-                    if getattr(part, "function_call", None):
-                        function_calls.append(part.function_call)
-                    elif getattr(part, "text", None):
-                        text_parts.append(part.text)
+    # ── sliding window history ──────────────────────────────────────────
 
-            if not function_calls:
-                return " ".join(text_parts).strip() or "(sin respuesta)"
+    def _windowed_history(self) -> list[dict[str, Any]]:
+        """Recent messages, always starting at a user message.
 
-            # Execute every tool call and collect responses
-            fc_response_parts: list[types.Part] = []
-            for fc in function_calls:
-                result_text = await self._bridge.call_tool(
-                    fc.name,
-                    dict(fc.args) if fc.args else {},
-                )
-                fc_response_parts.append(
+        Starting at a user message guarantees a tool result is never sent without
+        the assistant tool call that produced it. The current turn is always kept
+        whole, even if it alone exceeds the limit.
+        """
+        history = self._history
+        limit = max(2, self._settings.max_history_messages)
+        if len(history) <= limit:
+            return list(history)
+        current_turn = max(i for i, m in enumerate(history) if m["role"] == "user")
+        start = min(len(history) - limit, current_turn)
+        while start < current_turn and history[start]["role"] != "user":
+            start += 1
+        return list(history[start:])
+
+    # ── Google AI Studio adapter ────────────────────────────────────────
+
+    def _build_google_contents(self) -> list[Any]:
+        contents: list[Any] = []
+        pending_tool_parts: list[types.Part] = []
+
+        def _flush_tools() -> None:
+            nonlocal pending_tool_parts
+            if pending_tool_parts:
+                contents.append(types.Content(role="user", parts=pending_tool_parts))
+                pending_tool_parts = []
+
+        for msg in self._windowed_history():
+            role = msg["role"]
+            if role == "tool":
+                pending_tool_parts.append(
                     types.Part.from_function_response(
-                        name=fc.name,
-                        response={"result": result_text},
+                        name=msg["name"],
+                        response={"result": msg["content"]},
                     )
                 )
+                continue
 
-            # Feed results back to Gemini without blocking MCP's event loop
-            response = await self._send(fc_response_parts)
+            _flush_tools()
+            if role == "user":
+                contents.append(
+                    types.Content(role="user", parts=[types.Part.from_text(text=msg["content"])])
+                )
+            elif role == "assistant":
+                if msg.get("google_content") is not None:
+                    # Replay exactly what Gemini returned (keeps thought signatures).
+                    contents.append(msg["google_content"])
+                    continue
+                parts: list[types.Part] = []
+                if msg.get("content"):
+                    parts.append(types.Part.from_text(text=msg["content"]))
+                for tc in msg.get("tool_calls") or []:
+                    parts.append(
+                        types.Part.from_function_call(
+                            name=tc["name"], args=dict(tc.get("args") or {})
+                        )
+                    )
+                if parts:
+                    contents.append(types.Content(role="model", parts=parts))
 
-        return "Se alcanzó el límite de llamadas a herramientas."
+        _flush_tools()
+        return contents
+
+    async def _call_google(self, model: str) -> _ModelReply:
+        if self._client is None:
+            raise _ProviderCallError(401, "Cliente de Google AI Studio no inicializado.")
+
+        config_kwargs: dict[str, Any] = {
+            "system_instruction": self._settings.system_prompt,
+            "tools": self._tools or None,
+        }
+        # Gemma 4 models reject Gemini's thinking_config parameter.
+        if model.startswith("gemini-"):
+            config_kwargs["thinking_config"] = types.ThinkingConfig(
+                thinking_budget=self._settings.gemini_thinking_budget,
+            )
+
+        config = types.GenerateContentConfig(**config_kwargs)
+        contents = self._build_google_contents()
+
+        try:
+            response = await asyncio.to_thread(
+                self._client.models.generate_content,
+                model=model,
+                contents=contents,
+                config=config,
+            )
+        except genai_errors.APIError as exc:
+            raise _ProviderCallError(exc.code, str(exc)) from exc
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            raise _ProviderCallError(504, f"Timeout en {model}") from exc
+        except (httpx.HTTPError, OSError) as exc:
+            raise _ProviderCallError(503, f"Error de red con {model}: {exc}") from exc
+
+        candidates = getattr(response, "candidates", None) or []
+        if not candidates:
+            return _ModelReply(text=None)
+
+        content = getattr(candidates[0], "content", None)
+        parts = getattr(content, "parts", None) or []
+
+        tool_calls: list[_ToolCall] = []
+        texts: list[str] = []
+        for part in parts:
+            fc = getattr(part, "function_call", None)
+            if fc is not None:
+                fc_id = getattr(fc, "id", None)
+                call_id = (
+                    fc_id if isinstance(fc_id, str) and fc_id else f"call_{uuid.uuid4().hex[:8]}"
+                )
+                tool_calls.append(
+                    _ToolCall(
+                        id=call_id,
+                        name=fc.name,
+                        args=dict(fc.args) if fc.args else {},
+                    )
+                )
+                continue
+            text = getattr(part, "text", None)
+            if isinstance(text, str) and getattr(part, "thought", None) is not True:
+                texts.append(text)
+
+        if tool_calls:
+            return _ModelReply(tool_calls=tool_calls, raw_content=content)
+        return _ModelReply(text="".join(texts) or None)
+
+    # ── Groq (OpenAI-compatible) adapter ────────────────────────────────
+
+    def _build_openai_tools(self) -> list[dict[str, Any]]:
+        tools_payload: list[dict[str, Any]] = []
+        for tool in self._tools:
+            for decl in tool.function_declarations or []:
+                params: dict[str, Any] = {"type": "object", "properties": {}}
+                if decl.parameters is not None:
+                    dumped = decl.parameters.model_dump(exclude_none=True)
+                    # Convert Gemini uppercase type names to JSON Schema lowercase
+                    params = self._lowercase_schema_types(dumped)
+                tools_payload.append(
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": decl.name,
+                            "description": decl.description or "",
+                            "parameters": params,
+                        },
+                    }
+                )
+        return tools_payload
+
+    @classmethod
+    def _lowercase_schema_types(cls, node: Any) -> Any:
+        if isinstance(node, dict):
+            out: dict[str, Any] = {}
+            for k, v in node.items():
+                if k == "type" and isinstance(v, str):
+                    out[k] = v.lower()
+                else:
+                    out[k] = cls._lowercase_schema_types(v)
+            # Gemini marks optional values with ``nullable``; JSON Schema uses a type union.
+            if out.pop("nullable", None) is True and isinstance(out.get("type"), str):
+                out["type"] = [out["type"], "null"]
+            return out
+        if isinstance(node, list):
+            return [cls._lowercase_schema_types(item) for item in node]
+        return node
+
+    def _build_openai_messages(self) -> list[dict[str, Any]]:
+        messages: list[dict[str, Any]] = [
+            {
+                "role": "system",
+                "content": self._settings.system_prompt + _GROQ_VOICE_GUARDRAIL,
+            }
+        ]
+        for msg in self._windowed_history():
+            role = msg["role"]
+            if role == "user":
+                messages.append({"role": "user", "content": msg["content"]})
+            elif role == "assistant":
+                entry: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": msg.get("content") or "",
+                }
+                if msg.get("tool_calls"):
+                    entry["tool_calls"] = [
+                        {
+                            "id": tc["id"],
+                            "type": "function",
+                            "function": {
+                                "name": tc["name"],
+                                "arguments": json.dumps(tc.get("args") or {}, ensure_ascii=False),
+                            },
+                        }
+                        for tc in msg["tool_calls"]
+                    ]
+                messages.append(entry)
+            elif role == "tool":
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": msg["tool_call_id"],
+                        "content": msg["content"],
+                    }
+                )
+        return messages
+
+    async def _call_groq(self, model: str) -> _ModelReply:
+        if self._http is None or not self._settings.groq_api_key:
+            raise _ProviderCallError(401, "GROQ_API_KEY no configurada.")
+
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": self._build_openai_messages(),
+            "temperature": 0.4,
+        }
+        tools_payload = self._build_openai_tools()
+        if tools_payload:
+            payload["tools"] = tools_payload
+            payload["tool_choice"] = "auto"
+
+        # Keep voice latency low and save TPM: no extended reasoning.
+        lowered = model.lower()
+        if "qwen" in lowered:
+            payload["reasoning_effort"] = "none"
+        elif "gpt-oss" in lowered:
+            payload["reasoning_effort"] = "low"
+
+        headers = {
+            "Authorization": f"Bearer {self._settings.groq_api_key}",
+            "Content-Type": "application/json",
+        }
+
+        try:
+            resp = await self._http.post("/chat/completions", json=payload, headers=headers)
+        except httpx.TimeoutException as exc:
+            raise _ProviderCallError(504, f"Timeout en Groq ({model})") from exc
+        except httpx.HTTPError as exc:
+            raise _ProviderCallError(503, f"Error de red en Groq ({model}): {exc}") from exc
+
+        if resp.status_code >= 400:
+            retry_after: float | None = None
+            raw_ra = resp.headers.get("retry-after")
+            if raw_ra:
+                try:
+                    retry_after = float(raw_ra)
+                except ValueError:
+                    retry_after = None
+            try:
+                err_msg = resp.json().get("error", {}).get("message", resp.text)
+            except Exception:  # noqa: BLE001
+                err_msg = resp.text
+            raise _ProviderCallError(resp.status_code, err_msg, retry_after=retry_after)
+
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise _ProviderCallError(502, f"Respuesta no válida de Groq ({model})") from exc
+        choices = data.get("choices") or []
+        if not choices:
+            return _ModelReply(text=None)
+
+        message = choices[0].get("message") or {}
+        raw_tool_calls = message.get("tool_calls") or []
+        if raw_tool_calls:
+            parsed_calls: list[_ToolCall] = []
+            for tc in raw_tool_calls:
+                fn = tc.get("function") or {}
+                raw_args = fn.get("arguments") or "{}"
+                try:
+                    args_dict = (
+                        json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                    )
+                except json.JSONDecodeError:
+                    args_dict = {}
+                parsed_calls.append(
+                    _ToolCall(
+                        id=tc.get("id") or f"call_{uuid.uuid4().hex[:8]}",
+                        name=fn.get("name", ""),
+                        args=args_dict,
+                    )
+                )
+            return _ModelReply(tool_calls=parsed_calls)
+
+        text = _THINK_BLOCK_RE.sub("", message.get("content") or "").strip()
+        return _ModelReply(text=text or None)

@@ -23,8 +23,12 @@ def mock_bridge() -> AsyncMock:
 
 @pytest.fixture()
 def agent(sample_settings, mock_bridge) -> TrokoAgent:
+    # One-model cascade keeps these tests about the FC loop deterministic;
+    # rotation across models is covered in test_llm_cascade.py.
+    sample_settings.llm_cascade = ["google:gemini-3.8-flash"]
     a = TrokoAgent(sample_settings, mock_bridge)
-    a._chat = MagicMock()
+    a._client = MagicMock()
+    a._initialized = True
     return a
 
 
@@ -33,7 +37,7 @@ def agent(sample_settings, mock_bridge) -> TrokoAgent:
 
 class TestLifecycle:
     @pytest.mark.asyncio
-    async def test_initialize_configures_gemini_client_and_chat(
+    async def test_initialize_configures_gemini_client_and_requests(
         self, sample_settings, mock_bridge
     ) -> None:
         mapped_tools = [
@@ -56,14 +60,19 @@ class TestLifecycle:
         client_kwargs = mock_client_cls.call_args.kwargs
         assert client_kwargs["api_key"] == "test-key-not-real"
         assert client_kwargs["http_options"].timeout == 30_000
-        # Retries are done by TrokoAgent._send; the SDK must not add its own layer.
+        # Retries and fallbacks are done by TrokoAgent; the SDK must not add its own layer.
         assert client_kwargs["http_options"].retry_options.attempts == 1
 
-        chat_kwargs = mock_client.chats.create.call_args.kwargs
-        assert chat_kwargs["model"] == "gemini-3.5-flash"
-        assert chat_kwargs["config"].thinking_config.thinking_budget == 0
-        assert chat_kwargs["config"].tools == mapped_tools
-        assert "Troko" in chat_kwargs["config"].system_instruction
+        mock_client.models.generate_content.return_value = make_gemini_response(text="Hola.")
+        try:
+            assert await ag.process_turn("Hola") == "Hola."
+        finally:
+            await ag.shutdown()
+        request = mock_client.models.generate_content.call_args.kwargs
+        assert request["model"] == "gemini-3.8-flash"  # head of the default cascade
+        assert request["config"].thinking_config.thinking_budget == 0
+        assert request["config"].tools == mapped_tools
+        assert "Troko" in request["config"].system_instruction
 
     @pytest.mark.asyncio
     async def test_shutdown_closes_bridge(self, agent, mock_bridge) -> None:
@@ -77,7 +86,7 @@ class TestLifecycle:
 class TestProcessTurn:
     @pytest.mark.asyncio
     async def test_text_only_response(self, agent) -> None:
-        agent._chat.send_message.return_value = make_gemini_response(
+        agent._client.models.generate_content.return_value = make_gemini_response(
             text="Hola Julio, ¿en qué te ayudo?"
         )
         result = await agent.process_turn("Hola")
@@ -87,7 +96,7 @@ class TestProcessTurn:
     async def test_single_function_call(self, agent, mock_bridge) -> None:
         mock_bridge.call_tool.return_value = '{"tasks": ["Álgebra"]}'
 
-        agent._chat.send_message.side_effect = [
+        agent._client.models.generate_content.side_effect = [
             make_gemini_response(function_calls=[("get_tasks_today", {})]),
             make_gemini_response(text="Tienes pendiente Álgebra."),
         ]
@@ -100,7 +109,7 @@ class TestProcessTurn:
     async def test_function_call_with_args(self, agent, mock_bridge) -> None:
         mock_bridge.call_tool.return_value = '{"path": "01 Inbox/Inbox - Rust.md"}'
 
-        agent._chat.send_message.side_effect = [
+        agent._client.models.generate_content.side_effect = [
             make_gemini_response(
                 function_calls=[
                     ("capture_inbox", {"title": "Revisar Rust", "body": "Tutorial"})
@@ -123,7 +132,7 @@ class TestProcessTurn:
             '{"status": "active"}',
         ]
 
-        agent._chat.send_message.side_effect = [
+        agent._client.models.generate_content.side_effect = [
             make_gemini_response(function_calls=[("get_tasks_today", {})]),
             make_gemini_response(
                 function_calls=[("get_project_status", {"project_name": "Huerto"})]
@@ -138,7 +147,7 @@ class TestProcessTurn:
     @pytest.mark.asyncio
     async def test_max_iterations_safety(self, agent, mock_bridge) -> None:
         """FC loop stops after _MAX_FC_ITERATIONS."""
-        agent._chat.send_message.return_value = make_gemini_response(
+        agent._client.models.generate_content.return_value = make_gemini_response(
             function_calls=[("get_tasks_today", {})]
         )
         result = await agent.process_turn("loop")
@@ -146,7 +155,7 @@ class TestProcessTurn:
 
     @pytest.mark.asyncio
     async def test_empty_text_returns_fallback(self, agent) -> None:
-        agent._chat.send_message.return_value = make_gemini_response(text="")
+        agent._client.models.generate_content.return_value = make_gemini_response(text="")
         result = await agent.process_turn("Silencio")
         assert result == "(sin respuesta)"
 
@@ -154,7 +163,7 @@ class TestProcessTurn:
     async def test_none_candidates_returns_fallback(self, agent) -> None:
         empty_resp = MagicMock()
         empty_resp.candidates = None
-        agent._chat.send_message.return_value = empty_resp
+        agent._client.models.generate_content.return_value = empty_resp
         result = await agent.process_turn("Algo")
         assert result == "(sin respuesta)"
 
@@ -165,11 +174,11 @@ class TestProcessTurn:
         assert "error" in result.lower()
 
     @pytest.mark.asyncio
-    async def test_gemini_exception_returns_error(self, agent) -> None:
-        agent._chat.send_message.side_effect = Exception("503 Service Unavailable")
+    async def test_unexpected_exception_returns_generic_error_without_details(self, agent) -> None:
+        agent._client.models.generate_content.side_effect = Exception("secreto-interno 503")
         result = await agent.process_turn("Hola")
         assert "error" in result.lower()
-        assert "503" in result
+        assert "503" not in result and "secreto" not in result  # details go to the log only
 
 
 # ── confirmation flow ──────────────────────────────────────────────────
@@ -183,7 +192,7 @@ class TestConfirmationFlow:
             '{"staging_path": "/tmp/draft.md", '
             '"content_preview": "Álgebra 45 min"}'
         )
-        agent._chat.send_message.side_effect = [
+        agent._client.models.generate_content.side_effect = [
             make_gemini_response(
                 function_calls=[
                     (
@@ -209,7 +218,7 @@ class TestConfirmationFlow:
         mock_bridge.call_tool.return_value = (
             '{"final_path": "04 Estudios/Record.md", "status": "confirmed"}'
         )
-        agent._chat.send_message.side_effect = [
+        agent._client.models.generate_content.side_effect = [
             make_gemini_response(
                 function_calls=[
                     ("confirm_study_record", {"staging_path": "/tmp/draft.md"})
@@ -228,7 +237,7 @@ class TestConfirmationFlow:
     async def test_save_then_discard(self, agent, mock_bridge) -> None:
         """Turn 1: save_study_record → draft. Turn 2: discard."""
         mock_bridge.call_tool.return_value = '{"staging_path": "/tmp/draft.md"}'
-        agent._chat.send_message.side_effect = [
+        agent._client.models.generate_content.side_effect = [
             make_gemini_response(
                 function_calls=[
                     (
@@ -247,7 +256,7 @@ class TestConfirmationFlow:
         await agent.process_turn("Registra Álgebra 30 min")
 
         mock_bridge.call_tool.return_value = '{"status": "discarded"}'
-        agent._chat.send_message.side_effect = [
+        agent._client.models.generate_content.side_effect = [
             make_gemini_response(
                 function_calls=[
                     ("discard_study_record", {"staging_path": "/tmp/draft.md"})
@@ -274,7 +283,7 @@ class TestToolErrors:
             "[ERROR] Tool 'get_tasks_today' failed: ConnectionRefusedError"
         )
 
-        agent._chat.send_message.side_effect = [
+        agent._client.models.generate_content.side_effect = [
             make_gemini_response(function_calls=[("get_tasks_today", {})]),
             make_gemini_response(
                 text="No puedo acceder a VitaOS porque Obsidian no está abierto."
@@ -297,7 +306,7 @@ def _server_error(code: int) -> genai_errors.ServerError:
 class TestRetries:
     @pytest.mark.asyncio
     async def test_retries_503_then_succeeds_with_backoff(self, agent) -> None:
-        agent._chat.send_message.side_effect = [
+        agent._client.models.generate_content.side_effect = [
             _server_error(503),
             _server_error(504),
             make_gemini_response(text="Listo, Julio."),
@@ -306,46 +315,46 @@ class TestRetries:
             result = await agent.process_turn("Hola")
 
         assert result == "Listo, Julio."
-        assert agent._chat.send_message.call_count == 3
+        assert agent._client.models.generate_content.call_count == 3
         assert [c.args[0] for c in sleep.await_args_list] == [1.0, 2.0]
 
     @pytest.mark.asyncio
     async def test_exhausted_retries_return_spoken_message(self, agent) -> None:
-        agent._chat.send_message.side_effect = _server_error(503)
+        agent._client.models.generate_content.side_effect = _server_error(503)
         with patch("troko_agent.agent.asyncio.sleep", new_callable=AsyncMock):
             result = await agent.process_turn("Hola")
 
-        assert agent._chat.send_message.call_count == agent._settings.gemini_attempts
-        assert "no está disponible" in result
+        assert agent._client.models.generate_content.call_count == agent._settings.gemini_attempts
+        assert "no están disponibles" in result
         assert "503" not in result  # never read raw error text aloud
 
     @pytest.mark.asyncio
     async def test_non_transient_error_is_not_retried(self, agent) -> None:
-        agent._chat.send_message.side_effect = genai_errors.ClientError(
+        agent._client.models.generate_content.side_effect = genai_errors.ClientError(
             400, {"error": {"code": 400, "message": "bad", "status": "INVALID_ARGUMENT"}}
         )
         with patch("troko_agent.agent.asyncio.sleep", new_callable=AsyncMock) as sleep:
             result = await agent.process_turn("Hola")
 
-        assert agent._chat.send_message.call_count == 1
+        assert agent._client.models.generate_content.call_count == 1
         sleep.assert_not_awaited()
-        assert "error" in result.lower()
+        assert "no están disponibles" in result
 
     @pytest.mark.asyncio
     async def test_attempts_setting_of_one_disables_retry(self, agent) -> None:
         agent._settings.gemini_attempts = 1
-        agent._chat.send_message.side_effect = _server_error(503)
+        agent._client.models.generate_content.side_effect = _server_error(503)
         with patch("troko_agent.agent.asyncio.sleep", new_callable=AsyncMock) as sleep:
             await agent.process_turn("Hola")
 
-        assert agent._chat.send_message.call_count == 1
+        assert agent._client.models.generate_content.call_count == 1
         sleep.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_retry_after_tool_call_does_not_rerun_the_tool(
         self, agent, mock_bridge
     ) -> None:
-        agent._chat.send_message.side_effect = [
+        agent._client.models.generate_content.side_effect = [
             make_gemini_response(function_calls=[("get_tasks_today", {})]),
             _server_error(503),
             make_gemini_response(text="Tienes Álgebra."),
