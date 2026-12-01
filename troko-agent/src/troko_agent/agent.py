@@ -109,7 +109,7 @@ class TrokoAgent:
     _MINUTE_COOLDOWN = (15.0, 120.0, 60.0)  # (min, max, default) seconds
     _DAILY_COOLDOWN = (3600.0, 6 * 3600.0)  # (min, max) seconds
     _UNAVAILABLE_COOLDOWN = 6 * 3600.0
-    _TRANSIENT_COOLDOWN = 30.0
+    _TRANSIENT_COOLDOWN = 180.0
     _UNAVAILABLE_MESSAGE = (
         "Los modelos no están disponibles en este momento. Inténtalo de nuevo en unos segundos."
     )
@@ -388,6 +388,12 @@ class TrokoAgent:
             start += 1
         return list(history[start:])
 
+    def _system_prompt_for(self, candidate_key: str) -> str:
+        return (
+            f"{self._settings.system_prompt}\n\n"
+            f"Modelo LLM activo en este turno: {candidate_key}."
+        )
+
     # ── Google AI Studio adapter ────────────────────────────────────────
 
     def _build_google_contents(self) -> list[Any]:
@@ -441,7 +447,7 @@ class TrokoAgent:
             raise _ProviderCallError(401, "Cliente de Google AI Studio no inicializado.")
 
         config_kwargs: dict[str, Any] = {
-            "system_instruction": self._settings.system_prompt,
+            "system_instruction": self._system_prompt_for(f"google:{model}"),
             "tools": self._tools or None,
         }
         # Gemma 4 models reject Gemini's thinking_config parameter.
@@ -539,11 +545,16 @@ class TrokoAgent:
             return [cls._lowercase_schema_types(item) for item in node]
         return node
 
-    def _build_openai_messages(self) -> list[dict[str, Any]]:
+    def _build_openai_messages(self, model: str | None = None) -> list[dict[str, Any]]:
+        system_prompt = (
+            self._system_prompt_for(f"groq:{model}")
+            if model
+            else self._settings.system_prompt
+        )
         messages: list[dict[str, Any]] = [
             {
                 "role": "system",
-                "content": self._settings.system_prompt + _GROQ_VOICE_GUARDRAIL,
+                "content": system_prompt + _GROQ_VOICE_GUARDRAIL,
             }
         ]
         for msg in self._windowed_history():
@@ -584,7 +595,7 @@ class TrokoAgent:
 
         payload: dict[str, Any] = {
             "model": model,
-            "messages": self._build_openai_messages(),
+            "messages": self._build_openai_messages(model),
             "temperature": 0.4,
         }
         tools_payload = self._build_openai_tools()

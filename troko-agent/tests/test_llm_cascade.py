@@ -447,7 +447,7 @@ class TestOtherFailures:
                 await agent.process_turn("Otra")
                 assert models == ["gemini-3.6-flash"]
 
-                clock.now += 31  # ...until the short cooldown has passed
+                clock.now += 181  # ...until the 180s transient cooldown has passed
                 models.clear()
                 await agent.process_turn("Otra más")
                 assert models[0] == "gemini-3.8-flash"
