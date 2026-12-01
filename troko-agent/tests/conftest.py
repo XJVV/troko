@@ -14,11 +14,19 @@ from troko_agent.config import Settings
 # ── Settings fixture ───────────────────────────────────────────────────
 
 
+@pytest.fixture(autouse=True)
+def _isolate_settings_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ignore real env vars so tests see the defaults, not the developer's setup."""
+    for field in Settings.model_fields:
+        monkeypatch.delenv(field.upper(), raising=False)
+
+
 @pytest.fixture()
 def sample_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Settings:
     """Return a ``Settings`` with safe test defaults."""
     monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-real")
     return Settings(
+        _env_file=None,  # never read the real .env
         gemini_api_key="test-key-not-real",
         piper_model=tmp_path / "fake.onnx",
         mcp_server_venv=tmp_path / "python",

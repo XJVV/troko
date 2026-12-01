@@ -189,6 +189,7 @@ class TestLifecycle:
 
         monkeypatch.setenv("GEMINI_API_KEY", "fake")
         settings = Settings(
+            _env_file=None,
             gemini_api_key="fake",
             piper_model=tmp_path / "fake.onnx",
             mcp_server_venv=venv_python,

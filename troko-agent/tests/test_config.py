@@ -12,7 +12,7 @@ from troko_agent.config import Settings
 class TestSettingsDefaults:
     def test_loads_api_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("GEMINI_API_KEY", "k-123")
-        s = Settings(gemini_api_key="k-123")
+        s = Settings(_env_file=None, gemini_api_key="k-123")
         assert s.gemini_api_key == "k-123"
 
     def test_default_sample_rate(self, sample_settings: Settings) -> None:

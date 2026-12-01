@@ -12,6 +12,7 @@ from troko_agent.config import Settings
 
 def _make_settings(tmp_path) -> Settings:
     return Settings(
+        _env_file=None,
         gemini_api_key="fake",
         piper_model=tmp_path / "fake.onnx",
         mcp_server_venv=tmp_path / "python",
