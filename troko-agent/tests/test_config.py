@@ -33,6 +33,14 @@ class TestSettingsDefaults:
     def test_default_piper_length_scale(self, sample_settings: Settings) -> None:
         assert sample_settings.piper_length_scale == 0.88
 
+    def test_hardened_gemini_defaults(self, sample_settings: Settings) -> None:
+        assert sample_settings.gemini_timeout == 30_000
+        assert sample_settings.gemini_attempts == 3
+
+    def test_whisper_initial_prompt_has_domain_terms(self, sample_settings: Settings) -> None:
+        for term in ("Troko", "VitaOS", "Obsidian", "Inbox", "Julio"):
+            assert term in sample_settings.whisper_initial_prompt
+
     def test_exit_keywords_contains_adios(self, sample_settings: Settings) -> None:
         assert "adiós" in sample_settings.exit_keywords
 

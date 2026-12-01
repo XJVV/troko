@@ -5,6 +5,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from google.genai import errors as genai_errors
 from google.genai import types
 
 from tests.conftest import make_gemini_response
@@ -54,7 +55,8 @@ class TestLifecycle:
         mock_bridge.connect.assert_awaited_once()
         client_kwargs = mock_client_cls.call_args.kwargs
         assert client_kwargs["api_key"] == "test-key-not-real"
-        assert client_kwargs["http_options"].timeout == 20_000
+        assert client_kwargs["http_options"].timeout == 30_000
+        # Retries are done by TrokoAgent._send; the SDK must not add its own layer.
         assert client_kwargs["http_options"].retry_options.attempts == 1
 
         chat_kwargs = mock_client.chats.create.call_args.kwargs
@@ -281,3 +283,75 @@ class TestToolErrors:
 
         result = await agent.process_turn("¿Qué tengo pendiente?")
         assert "Obsidian" in result or "no puedo" in result.lower()
+
+
+# ── transient error retries ────────────────────────────────────────────
+
+
+def _server_error(code: int) -> genai_errors.ServerError:
+    return genai_errors.ServerError(
+        code, {"error": {"code": code, "message": "boom", "status": "UNAVAILABLE"}}
+    )
+
+
+class TestRetries:
+    @pytest.mark.asyncio
+    async def test_retries_503_then_succeeds_with_backoff(self, agent) -> None:
+        agent._chat.send_message.side_effect = [
+            _server_error(503),
+            _server_error(504),
+            make_gemini_response(text="Listo, Julio."),
+        ]
+        with patch("troko_agent.agent.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            result = await agent.process_turn("Hola")
+
+        assert result == "Listo, Julio."
+        assert agent._chat.send_message.call_count == 3
+        assert [c.args[0] for c in sleep.await_args_list] == [1.0, 2.0]
+
+    @pytest.mark.asyncio
+    async def test_exhausted_retries_return_spoken_message(self, agent) -> None:
+        agent._chat.send_message.side_effect = _server_error(503)
+        with patch("troko_agent.agent.asyncio.sleep", new_callable=AsyncMock):
+            result = await agent.process_turn("Hola")
+
+        assert agent._chat.send_message.call_count == agent._settings.gemini_attempts
+        assert "no está disponible" in result
+        assert "503" not in result  # never read raw error text aloud
+
+    @pytest.mark.asyncio
+    async def test_non_transient_error_is_not_retried(self, agent) -> None:
+        agent._chat.send_message.side_effect = genai_errors.ClientError(
+            400, {"error": {"code": 400, "message": "bad", "status": "INVALID_ARGUMENT"}}
+        )
+        with patch("troko_agent.agent.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            result = await agent.process_turn("Hola")
+
+        assert agent._chat.send_message.call_count == 1
+        sleep.assert_not_awaited()
+        assert "error" in result.lower()
+
+    @pytest.mark.asyncio
+    async def test_attempts_setting_of_one_disables_retry(self, agent) -> None:
+        agent._settings.gemini_attempts = 1
+        agent._chat.send_message.side_effect = _server_error(503)
+        with patch("troko_agent.agent.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            await agent.process_turn("Hola")
+
+        assert agent._chat.send_message.call_count == 1
+        sleep.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_retry_after_tool_call_does_not_rerun_the_tool(
+        self, agent, mock_bridge
+    ) -> None:
+        agent._chat.send_message.side_effect = [
+            make_gemini_response(function_calls=[("get_tasks_today", {})]),
+            _server_error(503),
+            make_gemini_response(text="Tienes Álgebra."),
+        ]
+        with patch("troko_agent.agent.asyncio.sleep", new_callable=AsyncMock):
+            result = await agent.process_turn("¿Qué tengo pendiente?")
+
+        assert "Álgebra" in result
+        mock_bridge.call_tool.assert_called_once_with("get_tasks_today", {})

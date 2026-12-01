@@ -5,7 +5,7 @@ import pytest
 import respx
 
 from mcp_vitaos.models.common import ObsidianAPIError
-from mcp_vitaos.models.projects import ProjectStatusInput
+from mcp_vitaos.models.projects import ProjectNotFound, ProjectStatusInput
 from mcp_vitaos.obsidian_client import ObsidianClient
 from mcp_vitaos.tools.projects import get_project_status
 
@@ -67,7 +67,24 @@ async def test_get_project_status_not_found(
     respx_mock.get(f"/vault/{quoted}").mock(return_value=httpx.Response(404, text="Not Found"))
 
     inp = ProjectStatusInput(project_name="Proyecto Desconocido")
-    with pytest.raises(ObsidianAPIError) as exc_info:
-        await get_project_status(inp, client)
+    result = await get_project_status(inp, client)
 
-    assert exc_info.value.status_code == 404
+    assert isinstance(result, ProjectNotFound)
+    assert result.found is False
+    assert result.project_name == "Proyecto Desconocido"
+    assert result.message == "El proyecto no existe en la carpeta 03 Projects/"
+    assert '"found": false' in result.model_dump_json(indent=2)
+
+
+@pytest.mark.asyncio
+async def test_get_project_status_other_errors_still_raise(
+    mock_client: tuple[ObsidianClient, respx.MockRouter],
+) -> None:
+    client, respx_mock = mock_client
+    quoted = quote("03 Projects/Project - Huerto.md", safe="/")
+    respx_mock.get(f"/vault/{quoted}").mock(return_value=httpx.Response(500, text="boom"))
+
+    with pytest.raises(ObsidianAPIError) as exc_info:
+        await get_project_status(ProjectStatusInput(project_name="Huerto"), client)
+
+    assert exc_info.value.status_code == 500

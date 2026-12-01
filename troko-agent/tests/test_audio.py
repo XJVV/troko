@@ -143,6 +143,27 @@ class TestTranscribe:
         assert result == "Hola mundo"
         mock_whisper.transcribe.assert_called_once()
 
+    @patch("troko_agent.audio.PiperVoice")
+    @patch("troko_agent.audio.WhisperModel")
+    def test_passes_initial_prompt_and_language(
+        self, mock_whisper_cls, mock_piper_cls, tmp_path
+    ) -> None:
+        mock_piper_cls.load.return_value = MagicMock()
+        from troko_agent.audio import AudioPipeline
+
+        mock_whisper = MagicMock()
+        mock_whisper.transcribe.return_value = ([], None)
+        mock_whisper_cls.return_value = mock_whisper
+
+        settings = _make_settings(tmp_path)
+        pipeline = AudioPipeline(settings)
+        pipeline.transcribe(np.zeros(16000, dtype="float32"))
+
+        kwargs = mock_whisper.transcribe.call_args.kwargs
+        assert kwargs["language"] == "es"
+        assert kwargs["initial_prompt"] == settings.whisper_initial_prompt
+        assert "Troko" in kwargs["initial_prompt"]
+
 
 # ── record_turn ────────────────────────────────────────────────────────
 

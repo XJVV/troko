@@ -14,8 +14,10 @@ class Settings(BaseSettings):
     gemini_api_key: str
     gemini_model: str = "gemini-3.5-flash"
     gemini_thinking_budget: int = 0
-    gemini_timeout: int = 20_000
-    gemini_attempts: int = 1
+    gemini_timeout: int = 30_000
+    # Total attempts per request (1 = no retry). Retries on transient 503/504
+    # are handled in TrokoAgent with a short exponential backoff.
+    gemini_attempts: int = 3
 
     # --- Audio ----------------------------------------------------------
     sample_rate: int = 16_000
@@ -28,6 +30,11 @@ class Settings(BaseSettings):
     whisper_model: str = "base"
     whisper_device: str = "cpu"
     whisper_compute_type: str = "int8"
+    # Domain vocabulary that biases Whisper toward proper nouns ("Troko", not "Elatro").
+    whisper_initial_prompt: str = (
+        "Troko, VitaOS, Obsidian, Inbox, proyectos, estudio, sesión de estudio, "
+        "tareas, archivos, carpetas, aplicaciones, Descargas, Documentos, Fedora, Julio."
+    )
 
     # --- Piper TTS ------------------------------------------------------
     piper_model: Path = Path("models/piper/es_ES-davefx-medium.onnx")

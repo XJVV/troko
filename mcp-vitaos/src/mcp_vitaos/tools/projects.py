@@ -1,4 +1,5 @@
-from mcp_vitaos.models.projects import ProjectStatus, ProjectStatusInput
+from mcp_vitaos.models.common import ObsidianAPIError
+from mcp_vitaos.models.projects import ProjectNotFound, ProjectStatus, ProjectStatusInput
 from mcp_vitaos.obsidian_client import ObsidianClient
 from mcp_vitaos.utils.frontmatter import parse_frontmatter
 from mcp_vitaos.utils.tasks_parser import extract_tasks_from_markdown
@@ -24,7 +25,7 @@ def extract_sections(body: str) -> dict[str, str]:
 async def get_project_status(
     input: ProjectStatusInput,
     client: ObsidianClient,
-) -> ProjectStatus:
+) -> ProjectStatus | ProjectNotFound:
     """Fetch status, metadata and tasks for a specific VitaOS project."""
     name = input.project_name.strip()
     clean_name = name
@@ -36,7 +37,16 @@ async def get_project_status(
     filename = f"Project - {clean_name}.md"
     vault_path = f"03 Projects/{filename}"
 
-    content = await client.read_file(vault_path)
+    try:
+        content = await client.read_file(vault_path)
+    except ObsidianAPIError as exc:
+        # ObsidianClient already turns httpx 404s into ObsidianAPIError.
+        if exc.status_code == 404:
+            return ProjectNotFound(
+                project_name=clean_name,
+                message="El proyecto no existe en la carpeta 03 Projects/",
+            )
+        raise
     frontmatter, body = parse_frontmatter(content)
     sections = extract_sections(body)
 

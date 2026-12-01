@@ -78,7 +78,12 @@ class AudioPipeline:
 
     def transcribe(self, audio: np.ndarray) -> str:
         """Transcribe *audio* to Spanish text via faster-whisper (CPU int8)."""
-        segments, _ = self._whisper.transcribe(audio, language="es", vad_filter=True)
+        segments, _ = self._whisper.transcribe(
+            audio,
+            language="es",
+            vad_filter=True,
+            initial_prompt=self._s.whisper_initial_prompt or None,
+        )
         return " ".join(s.text.strip() for s in segments).strip()
 
     # ── speech synthesis ────────────────────────────────────────────────
