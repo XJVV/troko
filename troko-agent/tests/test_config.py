@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 
-from troko_agent.config import Settings
+from troko_agent.config import ConfigError, Settings
 
 
 class TestSettingsDefaults:
@@ -60,3 +61,113 @@ class TestSettingsValidation:
         monkeypatch.chdir(tmp_path)
         with pytest.raises(Exception):
             Settings()
+
+
+def _write_servers(path: Path, servers: object) -> Path:
+    path.write_text(json.dumps({"servers": servers}))
+    return path
+
+
+class TestMcpServers:
+    def test_default_servers_file_is_servers_json(self, sample_settings: Settings) -> None:
+        assert Settings(_env_file=None, gemini_api_key="k").mcp_servers_file == Path("servers.json")
+
+    def test_falls_back_to_vitaos_when_file_is_missing(self, sample_settings: Settings) -> None:
+        assert not sample_settings.mcp_servers_file.exists()
+        (server,) = sample_settings.load_mcp_servers()
+
+        assert server.name == "vitaos"
+        assert server.enabled is True
+        assert server.venv == sample_settings.mcp_server_venv
+        assert server.module == sample_settings.mcp_server_module
+        assert server.cwd == sample_settings.mcp_server_cwd
+        assert server.src == sample_settings.mcp_server_src
+
+    def test_loads_servers_from_file(self, sample_settings: Settings, tmp_path: Path) -> None:
+        sample_settings.mcp_servers_file = _write_servers(
+            tmp_path / "servers.json",
+            [
+                {"name": "vitaos", "venv": "/abs/py", "module": "mcp_vitaos.server", "cwd": "/abs"},
+                {
+                    "name": "pc",
+                    "venv": "/abs/pc/py",
+                    "module": "mcp_pc_control.server",
+                    "cwd": "/abs/pc",
+                    "src": "/abs/pc/src",
+                    "enabled": False,
+                    "env": {"TROKO_SAFE_DIRS": "~/Descargas"},
+                },
+            ],
+        )
+        vitaos, pc = sample_settings.load_mcp_servers()
+
+        assert (vitaos.name, vitaos.enabled, vitaos.src, vitaos.env) == ("vitaos", True, None, {})
+        assert pc.enabled is False
+        assert pc.src == Path("/abs/pc/src")
+        assert pc.env == {"TROKO_SAFE_DIRS": "~/Descargas"}
+
+    def test_relative_paths_resolve_against_the_file_not_the_cwd(
+        self, sample_settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        agent_dir = tmp_path / "troko-agent"
+        agent_dir.mkdir()
+        sample_settings.mcp_servers_file = _write_servers(
+            agent_dir / "servers.json",
+            [
+                {
+                    "name": "vitaos",
+                    "venv": "../mcp-vitaos/.venv/bin/python",
+                    "module": "mcp_vitaos.server",
+                    "cwd": "../mcp-vitaos",
+                    "src": "../mcp-vitaos/src",
+                }
+            ],
+        )
+        elsewhere = tmp_path / "otro-lugar"
+        elsewhere.mkdir()
+        monkeypatch.chdir(elsewhere)
+
+        (server,) = sample_settings.load_mcp_servers()
+
+        assert server.venv == tmp_path / "mcp-vitaos" / ".venv" / "bin" / "python"
+        assert server.cwd == tmp_path / "mcp-vitaos"
+        assert server.src == tmp_path / "mcp-vitaos" / "src"
+
+    @pytest.mark.parametrize(
+        ("content", "fragment"),
+        [
+            ("{ no es json", "servers.json"),
+            ('{"servers": [{"name": "pc", "venv": "/p", "cwd": "/c"}]}', "servers.0.module"),
+            (
+                '{"servers": [{"name": "pc", "venv": "/p", "module": "m", "cwd": "/c",'
+                ' "enable": false}]}',
+                "servers.0.enable",
+            ),
+            (
+                '{"servers": [{"name": "1pc", "venv": "/p", "module": "m", "cwd": "/c"}]}',
+                "servers.0.name",
+            ),
+            ('{"servidores": []}', "servers"),
+        ],
+    )
+    def test_invalid_file_raises_readable_config_error(
+        self, sample_settings: Settings, tmp_path: Path, content: str, fragment: str
+    ) -> None:
+        bad = tmp_path / "servers.json"
+        bad.write_text(content)
+        sample_settings.mcp_servers_file = bad
+
+        with pytest.raises(ConfigError) as exc_info:
+            sample_settings.load_mcp_servers()
+
+        assert str(bad) in str(exc_info.value)
+        assert fragment in str(exc_info.value)
+
+    def test_duplicate_server_names_are_rejected(
+        self, sample_settings: Settings, tmp_path: Path
+    ) -> None:
+        one = {"name": "pc", "venv": "/p", "module": "m", "cwd": "/c"}
+        sample_settings.mcp_servers_file = _write_servers(tmp_path / "servers.json", [one, one])
+
+        with pytest.raises(ConfigError, match="repetido"):
+            sample_settings.load_mcp_servers()

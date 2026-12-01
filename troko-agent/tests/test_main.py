@@ -8,7 +8,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from troko_agent.main import run
+from troko_agent.config import ConfigError
+from troko_agent.main import _startup_greeting, main, run
 
 
 class TestCLIFlags:
@@ -86,3 +87,52 @@ class TestTextModeLoop:
             await run(text_mode=True)
 
         mock_agent.shutdown.assert_awaited_once()
+
+
+class TestStartupGreeting:
+    def test_plain_greeting_when_everything_started(self) -> None:
+        assert _startup_greeting({}) == "Listo Julio, ¿qué necesitas?"
+
+    def test_names_one_failed_module(self) -> None:
+        assert _startup_greeting({"pc-control": "boom"}) == (
+            "Listo Julio, pero no pude iniciar el módulo pc-control. ¿Qué necesitas?"
+        )
+
+    def test_names_several_failed_modules_without_error_details(self) -> None:
+        text = _startup_greeting({"pc": "FileNotFoundError: /x", "memory": "x", "tg": "y"})
+        assert "los módulos pc, memory y tg" in text
+        assert "FileNotFoundError" not in text  # details go to the console, not to the voice
+
+    @pytest.mark.asyncio
+    async def test_failed_module_is_announced_and_loop_still_runs(self, sample_settings) -> None:
+        mock_agent = AsyncMock()
+        mock_agent.process_turn = AsyncMock(return_value="Listo.")
+        bridge = MagicMock(failed_servers={"pc": "FileNotFoundError: /x"})
+        outputs: list[str] = []
+
+        with (
+            patch("troko_agent.main.Settings", return_value=sample_settings),
+            patch("troko_agent.main.MCPBridge", return_value=bridge),
+            patch("troko_agent.main.TrokoAgent", return_value=mock_agent),
+            patch("troko_agent.main._text_input", return_value=None),
+            patch("troko_agent.main._text_output", side_effect=outputs.append),
+        ):
+            await run(text_mode=True)
+
+        assert outputs == ["Listo Julio, pero no pude iniciar el módulo pc. ¿Qué necesitas?"]
+        mock_agent.shutdown.assert_awaited_once()
+
+
+class TestConfigErrorExit:
+    def test_broken_servers_json_exits_with_code_2_and_message(
+        self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(sys, "argv", ["troko", "--text"])
+        with (
+            patch("troko_agent.main.run", AsyncMock(side_effect=ConfigError("servers.json roto"))),
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            main()
+
+        assert exc_info.value.code == 2
+        assert "servers.json roto" in capsys.readouterr().err

@@ -1,0 +1,11 @@
+{
+  "servers": [
+    {
+      "name": "vitaos",
+      "venv": "../mcp-vitaos/.venv/bin/python",
+      "module": "mcp_vitaos.server",
+      "cwd": "../mcp-vitaos",
+      "src": "../mcp-vitaos/src"
+    }
+  ]
+}

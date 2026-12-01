@@ -1,8 +1,11 @@
-"""MCP client bridge — connects to MCP VitaOS and maps tools to Gemini."""
+"""MCP client bridge — connects to one or more MCP servers and maps their tools to Gemini."""
 
 from __future__ import annotations
 
+import logging
 import os
+from contextlib import AsyncExitStack
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from google.genai import types
@@ -10,7 +13,9 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 if TYPE_CHECKING:
-    from troko_agent.config import Settings
+    from troko_agent.config import MCPServerConfig, Settings
+
+logger = logging.getLogger(__name__)
 
 # JSON Schema type → Gemini Schema type string
 _JSON_TO_GEMINI: dict[str, str] = {
@@ -23,61 +28,126 @@ _JSON_TO_GEMINI: dict[str, str] = {
 }
 
 
+@dataclass
+class _Connection:
+    """A live session with one MCP server subprocess."""
+
+    config: MCPServerConfig
+    stack: AsyncExitStack
+    session: ClientSession
+    tools: list[Any] = field(default_factory=list)
+
+
+def _describe(exc: BaseException) -> str:
+    """Short, readable text for an exception (unwraps anyio/asyncio groups)."""
+    if isinstance(exc, BaseExceptionGroup):
+        return "; ".join(_describe(inner) for inner in exc.exceptions)
+    return f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+
+
 class MCPBridge:
-    """Manages the MCP VitaOS server subprocess and tool execution."""
+    """Launches the configured MCP servers and routes Gemini tool calls to them."""
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
-        self._session: ClientSession | None = None
-        self._tool_names: set[str] = set()
-        self._stdio_ctx: Any = None
-        self._session_ctx: Any = None
+        # Fail fast on a broken servers.json, before any subprocess starts.
+        self._servers = settings.load_mcp_servers()
+        self._connections: list[_Connection] = []
+        # tool name exposed to Gemini -> (server connection, tool name on that server)
+        self._routes: dict[str, tuple[_Connection, str]] = {}
+        # server name -> why it could not start (filled by connect())
+        self.failed_servers: dict[str, str] = {}
 
     # ── lifecycle ───────────────────────────────────────────────────────
 
     async def connect(self) -> list[types.Tool]:
-        """Launch MCP server, initialise session, return Gemini tools."""
-        # Use os.path.abspath (not Path.resolve) so .venv/bin/python symlink
-        # is preserved and the target virtualenv activates properly.
-        mcp_dir = os.path.abspath(self._settings.mcp_server_cwd)
-        env = os.environ.copy()
-        env["PYTHONPATH"] = os.path.abspath(self._settings.mcp_server_src)
+        """Launch every enabled server and return their tools for Gemini.
 
-        server_params = StdioServerParameters(
-            command=os.path.abspath(self._settings.mcp_server_venv),
-            args=["-m", self._settings.mcp_server_module],
-            cwd=mcp_dir,
+        A server that fails to start is recorded in ``failed_servers`` and
+        skipped, so the others keep working. Raises ``RuntimeError`` only when
+        servers were enabled and none of them could start.
+        """
+        self.failed_servers = {}
+        declarations: list[types.FunctionDeclaration] = []
+        enabled = [server for server in self._servers if server.enabled]
+
+        for cfg in enabled:
+            try:
+                conn = await self._open(cfg)
+            except Exception as exc:  # noqa: BLE001
+                self.failed_servers[cfg.name] = _describe(exc)
+                logger.warning(
+                    "MCP server %r failed to start: %s", cfg.name, self.failed_servers[cfg.name]
+                )
+                continue
+            self._connections.append(conn)
+            declarations.extend(self._register(conn))
+
+        if enabled and not self._connections:
+            details = "; ".join(f"{name}: {err}" for name, err in self.failed_servers.items())
+            raise RuntimeError(f"No se pudo iniciar ningún servidor MCP ({details})")
+
+        return [types.Tool(function_declarations=declarations)] if declarations else []
+
+    async def _open(self, cfg: MCPServerConfig) -> _Connection:
+        """Start one server subprocess and initialise its MCP session."""
+        # os.path.abspath (not Path.resolve) so the .venv/bin/python symlink
+        # is preserved and the target virtualenv activates properly.
+        env = os.environ.copy()
+        if cfg.src is not None:
+            env["PYTHONPATH"] = os.path.abspath(cfg.src)
+        env.update(cfg.env)
+
+        params = StdioServerParameters(
+            command=os.path.abspath(cfg.venv),
+            args=["-m", cfg.module],
+            cwd=os.path.abspath(cfg.cwd),
             env=env,
         )
 
+        stack = AsyncExitStack()
         try:
-            self._stdio_ctx = stdio_client(server_params)
-            read, write = await self._stdio_ctx.__aenter__()
-
-            self._session_ctx = ClientSession(read, write)
-            self._session = await self._session_ctx.__aenter__()
-            await self._session.initialize()
-
-            result = await self._session.list_tools()
-            self._tool_names = {t.name for t in result.tools}
-            return self._map_tools(result.tools)
-        except Exception:
-            await self.close()
+            read, write = await stack.enter_async_context(stdio_client(params))
+            session = await stack.enter_async_context(ClientSession(read, write))
+            await session.initialize()
+            result = await session.list_tools()
+            return _Connection(cfg, stack, session, list(result.tools))
+        except BaseException:
+            await stack.aclose()
             raise
 
+    def _register(self, conn: _Connection) -> list[types.FunctionDeclaration]:
+        """Expose *conn*'s tools to Gemini, prefixing names that are already taken."""
+        exposed_declarations: list[types.FunctionDeclaration] = []
+        for decl in self._map_tools(conn.tools)[0].function_declarations or []:
+            original = decl.name or ""
+            exposed = original
+            if exposed in self._routes:
+                exposed = f"{conn.config.name}__{original}"
+                logger.warning(
+                    "Tool %r already provided by another server; exposing %r as %r",
+                    original, conn.config.name, exposed,
+                )
+            if exposed in self._routes:
+                logger.warning(
+                    "Skipping tool %r from %r: name still taken", original, conn.config.name
+                )
+                continue
+            self._routes[exposed] = (conn, original)
+            exposed_declarations.append(
+                decl if exposed == original else decl.model_copy(update={"name": exposed})
+            )
+        return exposed_declarations
+
     async def close(self) -> None:
-        """Shut down session and server subprocess."""
-        try:
-            if self._session_ctx is not None:
-                ctx = self._session_ctx
-                self._session_ctx = None
-                await ctx.__aexit__(None, None, None)
-        finally:
-            self._session = None
-            if self._stdio_ctx is not None:
-                ctx = self._stdio_ctx
-                self._stdio_ctx = None
-                await ctx.__aexit__(None, None, None)
+        """Shut down every session and server subprocess, last opened first."""
+        connections, self._connections = self._connections, []
+        self._routes = {}
+        for conn in reversed(connections):
+            try:
+                await conn.stack.aclose()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Error closing MCP server %r: %s", conn.config.name, exc)
 
     # ── tool mapping ────────────────────────────────────────────────────
 
@@ -162,12 +232,14 @@ class MCPBridge:
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
         """Execute an MCP tool.  Never raises — returns error strings."""
-        if self._session is None:
+        if not self._connections:
             return "[ERROR] MCP session not initialised."
-        if name not in self._tool_names:
+        route = self._routes.get(name)
+        if route is None:
             return f"[ERROR] Unknown tool: {name}"
+        conn, original_name = route
         try:
-            result = await self._session.call_tool(name, arguments)
+            result = await conn.session.call_tool(original_name, arguments)
             texts = [c.text for c in result.content if hasattr(c, "text")]
             body = "\n".join(texts) if texts else "(sin resultado)"
             if getattr(result, "is_error", False):

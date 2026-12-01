@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import sys
 import time
+from collections.abc import Mapping
 
 from troko_agent.agent import TrokoAgent
-from troko_agent.config import Settings
+from troko_agent.config import ConfigError, Settings
 from troko_agent.mcp_bridge import MCPBridge
 
 
@@ -27,12 +29,26 @@ def _text_output(text: str) -> None:
     print(f"Troko: {text}")
 
 
+def _startup_greeting(failed_servers: Mapping[str, str]) -> str:
+    """Greeting, mentioning (by name only) any MCP module that did not start."""
+    if not failed_servers:
+        return "Listo Julio, ¿qué necesitas?"
+    names = list(failed_servers)
+    if len(names) == 1:
+        who = f"el módulo {names[0]}"
+    else:
+        who = "los módulos " + ", ".join(names[:-1]) + " y " + names[-1]
+    return f"Listo Julio, pero no pude iniciar {who}. ¿Qué necesitas?"
+
+
 # ── main loop ───────────────────────────────────────────────────────────
 
 
 async def run(*, text_mode: bool = False) -> None:
     """Initialise audio/MCP/LLM pipelines and execute the turn loop."""
     settings = Settings()
+    # Built before the audio models load so a broken servers.json fails fast.
+    bridge = MCPBridge(settings)
 
     # --- Audio (lazy — skipped in text mode) ----------------------------
     audio = None
@@ -44,16 +60,18 @@ async def run(*, text_mode: bool = False) -> None:
         print("    ✓ Whisper y Piper cargados en RAM")
 
     # --- MCP + Gemini ---------------------------------------------------
-    bridge = MCPBridge(settings)
     agent = TrokoAgent(settings, bridge)
 
     try:
         step = "2/3" if not text_mode else "1/2"
-        print(f"{step} Conectando con MCP VitaOS + Gemini...")
+        print(f"{step} Conectando servidores MCP + Gemini...")
         await agent.initialize()
         print("    ✓ Herramientas MCP mapeadas a Gemini")
+        failed_servers = dict(bridge.failed_servers)
+        for name, reason in failed_servers.items():
+            print(f"    ⚠ {name} no inició: {reason}")
 
-        greeting = "Listo Julio, ¿qué necesitas?"
+        greeting = _startup_greeting(failed_servers)
         if audio:
             audio.speak_sentences(greeting)
         else:
@@ -117,7 +135,11 @@ def main() -> None:
         help="Modo consola (stdin/stdout) sin micrófono ni altavoz.",
     )
     args = parser.parse_args()
-    asyncio.run(run(text_mode=args.text))
+    try:
+        asyncio.run(run(text_mode=args.text))
+    except ConfigError as exc:
+        print(f"Error de configuración: {exc}", file=sys.stderr)
+        raise SystemExit(2) from exc
 
 
 if __name__ == "__main__":

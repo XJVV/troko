@@ -27,6 +27,7 @@ def sample_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Settings
     monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-real")
     return Settings(
         _env_file=None,  # never read the real .env
+        mcp_servers_file=tmp_path / "servers.json",  # absent -> vitaos fallback
         gemini_api_key="test-key-not-real",
         piper_model=tmp_path / "fake.onnx",
         mcp_server_venv=tmp_path / "python",

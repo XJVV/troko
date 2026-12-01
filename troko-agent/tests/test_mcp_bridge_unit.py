@@ -2,16 +2,30 @@
 
 from __future__ import annotations
 
+import json
 import os
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from google.genai import types
+from mcp.types import Tool as McpTool
 
-from troko_agent.config import Settings
-from troko_agent.mcp_bridge import MCPBridge
+from troko_agent.config import MCPServerConfig, Settings
+from troko_agent.mcp_bridge import MCPBridge, _Connection
+
+
+def _attach(
+    bridge: MCPBridge, session: AsyncMock, *tool_names: str, server: str = "vitaos"
+) -> _Connection:
+    """Register a fake live server on *bridge* (what connect() does for real)."""
+    cfg = MCPServerConfig(name=server, venv="/x/python", module="m", cwd="/x")
+    conn = _Connection(cfg, AsyncExitStack(), session)
+    bridge._connections.append(conn)
+    for name in tool_names:
+        bridge._routes[name] = (conn, name)
+    return conn
 
 
 # ── _convert_schema ────────────────────────────────────────────────────
@@ -190,6 +204,7 @@ class TestLifecycle:
         monkeypatch.setenv("GEMINI_API_KEY", "fake")
         settings = Settings(
             _env_file=None,
+            mcp_servers_file=tmp_path / "servers.json",  # absent -> vitaos fallback
             gemini_api_key="fake",
             piper_model=tmp_path / "fake.onnx",
             mcp_server_venv=venv_python,
@@ -233,7 +248,6 @@ class TestCallTool:
     @pytest.mark.asyncio
     async def test_returns_text_on_success(self, sample_settings) -> None:
         bridge = MCPBridge(sample_settings)
-        bridge._tool_names = {"capture_inbox"}
 
         content = MagicMock()
         content.text = '{"path": "01 Inbox/Inbox - Test.md"}'
@@ -241,8 +255,9 @@ class TestCallTool:
         result.is_error = False
         result.content = [content]
 
-        bridge._session = AsyncMock()
-        bridge._session.call_tool = AsyncMock(return_value=result)
+        session = AsyncMock()
+        session.call_tool = AsyncMock(return_value=result)
+        _attach(bridge, session, "capture_inbox")
 
         out = await bridge.call_tool("capture_inbox", {"title": "Test"})
         assert "01 Inbox" in out
@@ -251,7 +266,6 @@ class TestCallTool:
     async def test_prefixes_error_when_is_error_true(self, sample_settings) -> None:
         """FastMCP returns ``is_error=True`` instead of raising on tool errors."""
         bridge = MCPBridge(sample_settings)
-        bridge._tool_names = {"get_tasks_today"}
 
         content = MagicMock()
         content.text = "Error calling tool 'get_tasks_today': Obsidian unreachable"
@@ -259,8 +273,9 @@ class TestCallTool:
         result.is_error = True
         result.content = [content]
 
-        bridge._session = AsyncMock()
-        bridge._session.call_tool = AsyncMock(return_value=result)
+        session = AsyncMock()
+        session.call_tool = AsyncMock(return_value=result)
+        _attach(bridge, session, "get_tasks_today")
 
         out = await bridge.call_tool("get_tasks_today", {})
         assert out.startswith("[ERROR]")
@@ -268,27 +283,203 @@ class TestCallTool:
 
     @pytest.mark.asyncio
     async def test_returns_error_when_session_none(self, sample_settings) -> None:
-        bridge = MCPBridge(sample_settings)
-        bridge._session = None
+        bridge = MCPBridge(sample_settings)  # connect() never ran
         out = await bridge.call_tool("anything", {})
         assert out.startswith("[ERROR]")
 
     @pytest.mark.asyncio
     async def test_returns_error_for_unknown_tool(self, sample_settings) -> None:
         bridge = MCPBridge(sample_settings)
-        bridge._session = AsyncMock()
-        bridge._tool_names = {"capture_inbox"}
+        _attach(bridge, AsyncMock(), "capture_inbox")
         out = await bridge.call_tool("nonexistent", {})
         assert "[ERROR]" in out and "Unknown tool" in out
 
     @pytest.mark.asyncio
     async def test_returns_error_on_exception(self, sample_settings) -> None:
         bridge = MCPBridge(sample_settings)
-        bridge._tool_names = {"capture_inbox"}
-        bridge._session = AsyncMock()
-        bridge._session.call_tool = AsyncMock(
-            side_effect=ConnectionRefusedError("Obsidian is closed")
-        )
+        session = AsyncMock()
+        session.call_tool = AsyncMock(side_effect=ConnectionRefusedError("Obsidian is closed"))
+        _attach(bridge, session, "capture_inbox")
         out = await bridge.call_tool("capture_inbox", {"title": "X"})
         assert "[ERROR]" in out
         assert "Obsidian" in out
+
+
+# ── multi-server ───────────────────────────────────────────────────────
+
+
+def _mcp_tool(name: str) -> McpTool:
+    return McpTool(
+        name=name,
+        description=f"{name} tool",
+        inputSchema={"type": "object", "properties": {}, "additionalProperties": False},
+    )
+
+
+@pytest.fixture()
+def multi(tmp_path: Path, sample_settings):
+    """Build a bridge from a servers.json whose ``_open`` is faked per server."""
+
+    def build(servers: list[dict], tools_by_server: dict[str, list[str]], broken=()):
+        entries = [
+            {"venv": "/x/python", "module": "m", "cwd": "/x", **server} for server in servers
+        ]
+        path = tmp_path / "servers.json"
+        path.write_text(json.dumps({"servers": entries}))
+        sample_settings.mcp_servers_file = path
+        bridge = MCPBridge(sample_settings)
+        opened: list[str] = []
+        closed: list[str] = []
+
+        async def fake_open(cfg: MCPServerConfig) -> _Connection:
+            opened.append(cfg.name)
+            if cfg.name in broken:
+                raise FileNotFoundError(f"no existe {cfg.venv}")
+            stack = AsyncExitStack()
+            stack.push_async_callback(_record(closed, cfg.name))
+            tools = [_mcp_tool(n) for n in tools_by_server[cfg.name]]
+            return _Connection(cfg, stack, AsyncMock(), tools)
+
+        bridge._open = fake_open  # type: ignore[method-assign]
+        return bridge, opened, closed
+
+    return build
+
+
+def _record(log: list[str], name: str):
+    async def _cb() -> None:
+        log.append(name)
+
+    return _cb
+
+
+def _names(tools: list[types.Tool]) -> list[str]:
+    return [d.name for t in tools for d in t.function_declarations]
+
+
+class TestMultiServer:
+    @pytest.mark.asyncio
+    async def test_combines_tools_from_all_servers_with_flat_names(self, multi) -> None:
+        bridge, opened, _ = multi(
+            [{"name": "vitaos"}, {"name": "pc"}],
+            {"vitaos": ["capture_inbox"], "pc": ["open_app", "move_file"]},
+        )
+        tools = await bridge.connect()
+
+        assert opened == ["vitaos", "pc"]
+        assert _names(tools) == ["capture_inbox", "open_app", "move_file"]
+        assert bridge.failed_servers == {}
+
+    @pytest.mark.asyncio
+    async def test_routes_each_call_to_the_owning_server(self, multi) -> None:
+        bridge, _, _ = multi(
+            [{"name": "vitaos"}, {"name": "pc"}],
+            {"vitaos": ["capture_inbox"], "pc": ["open_app"]},
+        )
+        await bridge.connect()
+        for conn in bridge._connections:
+            conn.session.call_tool = AsyncMock(
+                return_value=MagicMock(is_error=False, content=[MagicMock(text=conn.config.name)])
+            )
+
+        assert await bridge.call_tool("open_app", {"app": "obsidian"}) == "pc"
+        assert await bridge.call_tool("capture_inbox", {"title": "x"}) == "vitaos"
+        bridge._connections[1].session.call_tool.assert_awaited_once_with(
+            "open_app", {"app": "obsidian"}
+        )
+
+    @pytest.mark.asyncio
+    async def test_name_collision_prefixes_only_the_later_server(self, multi) -> None:
+        bridge, _, _ = multi(
+            [{"name": "vitaos"}, {"name": "pc"}],
+            {"vitaos": ["search", "capture_inbox"], "pc": ["search", "open_app"]},
+        )
+        tools = await bridge.connect()
+
+        assert _names(tools) == ["search", "capture_inbox", "pc__search", "open_app"]
+
+        for conn in bridge._connections:
+            conn.session.call_tool = AsyncMock(
+                return_value=MagicMock(is_error=False, content=[MagicMock(text=conn.config.name)])
+            )
+        assert await bridge.call_tool("search", {}) == "vitaos"
+        assert await bridge.call_tool("pc__search", {}) == "pc"
+        # the prefixed alias is only a Gemini-facing name: the server gets the real one
+        bridge._connections[1].session.call_tool.assert_awaited_once_with("search", {})
+
+    @pytest.mark.asyncio
+    async def test_disabled_server_is_never_started_nor_reported(self, multi) -> None:
+        bridge, opened, _ = multi(
+            [{"name": "vitaos"}, {"name": "pc", "enabled": False}],
+            {"vitaos": ["capture_inbox"], "pc": ["open_app"]},
+        )
+        tools = await bridge.connect()
+
+        assert opened == ["vitaos"]
+        assert _names(tools) == ["capture_inbox"]
+        assert bridge.failed_servers == {}
+
+    @pytest.mark.asyncio
+    async def test_failed_server_is_isolated_and_reported(self, multi) -> None:
+        bridge, opened, _ = multi(
+            [{"name": "pc"}, {"name": "vitaos"}],
+            {"vitaos": ["capture_inbox"]},
+            broken={"pc"},
+        )
+        tools = await bridge.connect()
+
+        assert opened == ["pc", "vitaos"]
+        assert _names(tools) == ["capture_inbox"]
+        assert list(bridge.failed_servers) == ["pc"]
+        assert "FileNotFoundError" in bridge.failed_servers["pc"]
+
+    @pytest.mark.asyncio
+    async def test_raises_when_every_enabled_server_fails(self, multi) -> None:
+        bridge, _, _ = multi(
+            [{"name": "vitaos"}, {"name": "pc"}], {}, broken={"vitaos", "pc"}
+        )
+        with pytest.raises(RuntimeError, match="vitaos.*pc"):
+            await bridge.connect()
+        await bridge.close()  # must be safe after a failed connect
+
+    @pytest.mark.asyncio
+    async def test_no_enabled_servers_means_no_tools_and_no_error(self, multi) -> None:
+        bridge, opened, _ = multi([{"name": "pc", "enabled": False}], {})
+        assert await bridge.connect() == []
+        assert opened == []
+
+    @pytest.mark.asyncio
+    async def test_close_shuts_servers_down_in_reverse_order(self, multi) -> None:
+        bridge, _, closed = multi(
+            [{"name": "vitaos"}, {"name": "pc"}, {"name": "memory"}],
+            {"vitaos": ["a"], "pc": ["b"], "memory": ["c"]},
+        )
+        await bridge.connect()
+        await bridge.close()
+
+        assert closed == ["memory", "pc", "vitaos"]
+        assert await bridge.call_tool("a", {}) == "[ERROR] MCP session not initialised."
+
+    @pytest.mark.asyncio
+    async def test_close_keeps_going_if_one_server_fails_to_close(self, multi) -> None:
+        bridge, _, closed = multi(
+            [{"name": "vitaos"}, {"name": "pc"}], {"vitaos": ["a"], "pc": ["b"]}
+        )
+        await bridge.connect()
+
+        async def boom() -> None:
+            raise RuntimeError("no cierra")
+
+        bridge._connections[1].stack.push_async_callback(boom)
+        await bridge.close()
+
+        assert closed == ["pc", "vitaos"]  # pc's own callback still ran, then vitaos
+
+    def test_bad_servers_json_fails_at_construction(self, tmp_path: Path, sample_settings) -> None:
+        from troko_agent.config import ConfigError
+
+        bad = tmp_path / "servers.json"
+        bad.write_text("{ no es json")
+        sample_settings.mcp_servers_file = bad
+        with pytest.raises(ConfigError):
+            MCPBridge(sample_settings)
