@@ -1,5 +1,25 @@
-VitaOS/
-.obsidian/
-.env
-__pycache__/
+# Entornos virtuales y caché de Python
 .venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Claves y variables de entorno (NUNCA subir)
+.env
+*.env
+
+# Modelos locales de audio (Piper / Whisper)
+models/
+
+# Archivos temporales de Obsidian y editores
+.mcp_staging/
+.vscode/
+.idea/
+
+# Bóveda personal de Obsidian
+VitaOS/
+
+# Bóveda personal de Obsidian
+VitaOS/

@@ -1,9 +1,19 @@
-.env
+# Entornos virtuales y caché de Python
 .venv/
+venv/
 __pycache__/
-*.pyc
+*.py[cod]
 *.egg-info/
 .pytest_cache/
-dist/
-build/
+
+# Claves y variables de entorno (NUNCA subir)
+.env
+*.env
+
+# Modelos locales de audio (Piper / Whisper)
 models/
+
+# Archivos temporales de Obsidian y editores
+.mcp_staging/
+.vscode/
+.idea/
