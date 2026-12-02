@@ -66,6 +66,8 @@ class _ModelReply:
     # Google only: the model's Content exactly as returned. Gemini 3 requires the
     # thought signatures inside it to be sent back with function calls (else HTTP 400).
     raw_content: Any = None
+    # ``provider:model`` that produced this reply (filled in by the cascade).
+    source: str | None = None
 
 
 class _ProviderCallError(Exception):
@@ -191,15 +193,11 @@ class TrokoAgent:
             return "Hubo un error con el agente: sesión no inicializada."
 
         self._history.append({"role": "user", "content": user_text})
-        # Tool calls made by a non-Google provider carry no Gemini thought signature,
-        # so Gemini 3 models must not take over the rest of this turn.
-        avoid_gemini = False
         try:
             for _ in range(self._MAX_FC_ITERATIONS):
-                reply = await self._send_with_cascade(avoid_gemini=avoid_gemini)
+                reply = await self._send_with_cascade()
 
                 if reply.tool_calls:
-                    avoid_gemini = avoid_gemini or reply.raw_content is None
                     self._history.append(
                         {
                             "role": "assistant",
@@ -209,10 +207,13 @@ class TrokoAgent:
                                 for tc in reply.tool_calls
                             ],
                             "google_content": reply.raw_content,
+                            "source": reply.source,
                         }
                     )
                     for tc in reply.tool_calls:
-                        tool_result = await self._bridge.call_tool(tc.name, tc.args)
+                        tool_result = self._clip_tool_result(
+                            await self._bridge.call_tool(tc.name, tc.args)
+                        )
                         self._history.append(
                             {
                                 "role": "tool",
@@ -241,6 +242,17 @@ class TrokoAgent:
             logger.exception("Error inesperado en el turno")
             return self._GENERIC_ERROR_MESSAGE  # details go to the log, never to the voice
 
+    def _clip_tool_result(self, text: str) -> str:
+        """Cap a tool result before it enters the history (Groq's free tier is ~8k tokens/min)."""
+        limit = self._settings.max_tool_result_chars
+        if limit <= 0 or len(text) <= limit:
+            return text
+        omitted = len(text) - limit
+        return (
+            f"{text[:limit]}\n[... recortado: {omitted} caracteres omitidos. "
+            "Pide algo más específico si necesitas el resto.]"
+        )
+
     def _close_failed_turn(self) -> None:
         """Keep the history well-formed after a turn that failed part-way."""
         if not self._history:
@@ -263,18 +275,12 @@ class TrokoAgent:
     def _set_cooldown(self, key: str, seconds: float) -> None:
         self._cooldown_until[key] = math.inf if math.isinf(seconds) else self._clock() + seconds
 
-    async def _send_with_cascade(self, *, avoid_gemini: bool = False) -> _ModelReply:
+    async def _send_with_cascade(self) -> _ModelReply:
         """Try candidates in priority order; any failure moves on to the next one."""
         last_error: _ProviderCallError | None = None
 
         for candidate in self._cascade:
             if self._in_cooldown(candidate.key):
-                continue
-            if (
-                avoid_gemini
-                and candidate.provider == "google"
-                and candidate.model.startswith("gemini-")
-            ):
                 continue
 
             try:
@@ -290,6 +296,7 @@ class TrokoAgent:
                         "⚠ %s no disponible; usando %s", self._active_candidate_key, candidate.key
                     )
                 self._active_candidate_key = candidate.key
+            reply.source = candidate.key
             return reply
 
         if last_error is not None:
@@ -396,7 +403,36 @@ class TrokoAgent:
 
     # ── Google AI Studio adapter ────────────────────────────────────────
 
-    def _build_google_contents(self) -> list[Any]:
+    def _segments(self) -> list[list[dict[str, Any]]]:
+        """The windowed history split into turns (each one starts at a user message)."""
+        segments: list[list[dict[str, Any]]] = []
+        for msg in self._windowed_history():
+            if msg["role"] == "user" or not segments:
+                segments.append([])
+            segments[-1].append(msg)
+        return segments
+
+    def _build_google_contents(self, model: str) -> list[Any]:
+        """History as Gemini ``Content``.
+
+        A thought signature only works with the model that produced it. So a turn's
+        tool exchange is replayed natively only if *this* model made all of its calls;
+        otherwise it is handed over as plain text (no function parts, nothing to validate).
+        """
+        target = f"google:{model}"
+        contents: list[Any] = []
+        for segment in self._segments():
+            calls = [m for m in segment if m["role"] == "assistant" and m.get("tool_calls")]
+            replayable = all(
+                m.get("google_content") is not None and m.get("source") == target for m in calls
+            )
+            contents.extend(
+                self._native_contents(segment) if replayable else self._collapsed_contents(segment)
+            )
+        return contents
+
+    @staticmethod
+    def _native_contents(messages: list[dict[str, Any]]) -> list[Any]:
         contents: list[Any] = []
         pending_tool_parts: list[types.Part] = []
 
@@ -406,7 +442,7 @@ class TrokoAgent:
                 contents.append(types.Content(role="user", parts=pending_tool_parts))
                 pending_tool_parts = []
 
-        for msg in self._windowed_history():
+        for msg in messages:
             role = msg["role"]
             if role == "tool":
                 pending_tool_parts.append(
@@ -442,6 +478,33 @@ class TrokoAgent:
         _flush_tools()
         return contents
 
+    @staticmethod
+    def _collapsed_contents(messages: list[dict[str, Any]]) -> list[Any]:
+        """One turn with its tool exchange written as text inside the user message."""
+        results = {m["tool_call_id"]: m["content"] for m in messages if m["role"] == "tool"}
+        lines = [
+            f"- {tc['name']}({json.dumps(tc.get('args') or {}, ensure_ascii=False)}) "
+            f"→ {results.get(tc['id'], '(sin resultado)')}"
+            for m in messages
+            if m["role"] == "assistant"
+            for tc in m.get("tool_calls") or []
+        ]
+        parts = [types.Part.from_text(text=messages[0]["content"])]
+        if lines:
+            parts.append(
+                types.Part.from_text(
+                    text="[Herramientas ya ejecutadas para esta petición; usa sus resultados "
+                    "y no las repitas]\n" + "\n".join(lines)
+                )
+            )
+        contents: list[Any] = [types.Content(role="user", parts=parts)]
+        for msg in messages[1:]:
+            if msg["role"] == "assistant" and not msg.get("tool_calls") and msg.get("content"):
+                contents.append(
+                    types.Content(role="model", parts=[types.Part.from_text(text=msg["content"])])
+                )
+        return contents
+
     async def _call_google(self, model: str) -> _ModelReply:
         if self._client is None:
             raise _ProviderCallError(401, "Cliente de Google AI Studio no inicializado.")
@@ -457,7 +520,7 @@ class TrokoAgent:
             )
 
         config = types.GenerateContentConfig(**config_kwargs)
-        contents = self._build_google_contents()
+        contents = self._build_google_contents(model)
 
         try:
             response = await asyncio.to_thread(

@@ -301,6 +301,17 @@ async def _agent(
         await agent.shutdown()
 
 
+def _function_parts(contents: list) -> list:
+    """Every function_call / function_response part inside *contents*."""
+    return [
+        part
+        for content in contents
+        for part in content.parts
+        if getattr(part, "function_call", None) is not None
+        or getattr(part, "function_response", None) is not None
+    ]
+
+
 def _recorder(models: list[str], failing: dict[str, Exception]):
     """generate_content stub: raises ``failing[model]`` or answers with plain text."""
 
@@ -548,21 +559,20 @@ class TestGeminiThoughtSignatures:
         assert replayed.parts[0].thought_signature == b"SIGNATURE"
 
     @pytest.mark.asyncio
-    async def test_tool_calls_made_by_groq_are_never_handed_to_a_gemini_model_mid_turn(
+    async def test_a_gemini_model_taking_over_after_groq_gets_the_tool_exchange_as_text(
         self, cascade_settings: Settings, mock_bridge: MagicMock
     ) -> None:
-        """A Groq tool call has no signature, so a Gemini 3 model would reject the turn."""
-        cascade_settings.llm_cascade = [
-            "groq:openai/gpt-oss-120b",
-            "google:gemini-3.8-flash",
-            "google:gemma-4-31b-it",
-        ]
-        groq_bodies: list[dict] = []
-        google_models: list[str] = []
+        """Groq's tool call has no signature: Gemini must see it as text, not as a function call."""
+        cascade_settings.llm_cascade = ["groq:openai/gpt-oss-120b", "google:gemini-3.8-flash"]
+        mock_bridge.call_tool.return_value = "Álgebra y Física"
+        sent: list[list] = []
+
+        def generate(*, model: str, contents, config):
+            sent.append(contents)
+            return make_gemini_response(text="Tienes Álgebra y Física.")
 
         def groq_handler(request: httpx.Request) -> httpx.Response:
             body = json.loads(request.content)
-            groq_bodies.append(body)
             if any(m["role"] == "tool" for m in body["messages"]):
                 return httpx.Response(
                     429, json={"error": {"message": "Rate limit on tokens per day (TPD)"}}
@@ -570,20 +580,139 @@ class TestGeminiThoughtSignatures:
             call = {"id": "c1", "type": "function", "function": {"name": "get_tasks_today", "arguments": "{}"}}
             return httpx.Response(200, json={"choices": [{"message": {"tool_calls": [call]}}]})
 
-        async with _agent(
-            cascade_settings,
-            mock_bridge,
-            generate=_recorder(google_models, {}),
-            groq_handler=groq_handler,
-        ) as (agent, _):
-            reply = await agent.process_turn("¿Qué tengo pendiente?")
-            assert reply == "ok gemma-4-31b-it"
-            assert google_models == ["gemma-4-31b-it"]  # gemini-3.8-flash skipped mid-turn
+        async with _agent(cascade_settings, mock_bridge, generate=generate, groq_handler=groq_handler) as (
+            agent, _
+        ):
+            assert await agent.process_turn("¿Qué tengo pendiente?") == "Tienes Álgebra y Física."
 
-            google_models.clear()  # a NEW turn is free to use Gemini again
-            assert await agent.process_turn("Gracias") == "ok gemini-3.8-flash"
+        (contents,) = sent
+        assert [c.role for c in contents] == ["user"]
+        texts = [part.text for part in contents[0].parts]
+        assert texts[0] == "¿Qué tengo pendiente?"
+        assert "get_tasks_today" in texts[1] and "Álgebra y Física" in texts[1]
+        assert _function_parts(contents) == []  # nothing for Gemini 3 to validate
 
-        assert groq_bodies[0]["reasoning_effort"] == "low"  # gpt-oss: keep voice latency low
+    @pytest.mark.asyncio
+    async def test_signed_calls_are_not_replayed_to_a_different_gemini_model(
+        self, sample_settings: Settings, mock_bridge: MagicMock
+    ) -> None:
+        """The 400 INVALID_ARGUMENT seen live: model A signs a call, A fails, B takes over."""
+        sample_settings.llm_cascade = ["google:gemini-3.8-flash", "google:gemini-3.5-flash-lite"]
+        mock_bridge.call_tool.return_value = "Álgebra"
+        signed = MagicMock()
+        signed.candidates = [
+            MagicMock(
+                content=types.Content(
+                    role="model",
+                    parts=[
+                        types.Part(
+                            function_call=types.FunctionCall(name="get_tasks_today", args={}),
+                            thought_signature=b"SIGNED-BY-3.8",
+                        )
+                    ],
+                )
+            )
+        ]
+        seen: dict[str, list] = {}
+        calls = {"flash": 0}
+
+        def generate(*, model: str, contents, config):
+            seen.setdefault(model, []).append(contents)
+            if model == "gemini-3.8-flash":
+                calls["flash"] += 1
+                if calls["flash"] == 1:
+                    return signed
+                raise _server_error(503)
+            return make_gemini_response(text="Tienes Álgebra.")
+
+        with patch("troko_agent.agent.asyncio.sleep", new_callable=AsyncMock):
+            async with _agent(sample_settings, mock_bridge, generate=generate) as (agent, _):
+                assert await agent.process_turn("¿Qué tengo?") == "Tienes Álgebra."
+
+        (lite_contents,) = seen["gemini-3.5-flash-lite"]
+        assert _function_parts(lite_contents) == []
+        assert "Álgebra" in lite_contents[0].parts[1].text
+
+    @pytest.mark.asyncio
+    async def test_old_turns_are_replayed_natively_only_to_the_model_that_made_them(
+        self, sample_settings: Settings, mock_bridge: MagicMock
+    ) -> None:
+        sample_settings.llm_cascade = ["google:gemini-3.8-flash", "google:gemini-3.5-flash-lite"]
+        clock = FakeClock()
+        signed = MagicMock()
+        signed.candidates = [
+            MagicMock(
+                content=types.Content(
+                    role="model",
+                    parts=[
+                        types.Part(
+                            function_call=types.FunctionCall(name="get_tasks_today", args={}),
+                            thought_signature=b"SIG",
+                        )
+                    ],
+                )
+            )
+        ]
+        queue = {"gemini-3.8-flash": [signed, make_gemini_response(text="Tienes Álgebra.")]}
+        seen: list[tuple[str, list]] = []
+
+        def generate(*, model: str, contents, config):
+            seen.append((model, contents))
+            if model == "gemini-3.8-flash" and queue["gemini-3.8-flash"]:
+                return queue["gemini-3.8-flash"].pop(0)
+            if model == "gemini-3.8-flash":
+                raise _api_error(429, f"{GENERIC_QUOTA} Please retry in 46s")
+            return make_gemini_response(text="Listo.")
+
+        async with _agent(sample_settings, mock_bridge, generate=generate, clock=clock) as (agent, _):
+            await agent.process_turn("¿Qué tengo?")  # turn 1: 3.8 calls a tool
+            seen.clear()
+            await agent.process_turn("Gracias")  # 3.8 is rate limited -> lite takes over
+
+            lite_contents = next(c for m, c in seen if m == "gemini-3.5-flash-lite")
+            assert _function_parts(lite_contents) == []  # turn 1 arrives as text
+            assert "get_tasks_today" in lite_contents[0].parts[1].text
+
+            clock.now += 120  # 3.8 is back: it can replay its own signed call
+            seen.clear()
+            queue["gemini-3.8-flash"].append(make_gemini_response(text="De nada."))
+            await agent.process_turn("Otra")
+            own = next(c for m, c in seen if m == "gemini-3.8-flash")
+            assert len(_function_parts(own)) == 2  # function_call (signed) + function_response
+
+
+class TestToolResultBudget:
+    @pytest.mark.asyncio
+    async def test_huge_tool_results_are_clipped_before_entering_the_history(
+        self, sample_settings: Settings, mock_bridge: MagicMock
+    ) -> None:
+        """Seen live: a 16,500-token vault search got HTTP 413 from Groq's free tier."""
+        sample_settings.llm_cascade = ["google:gemini-3.8-flash"]
+        mock_bridge.call_tool.return_value = "x" * 20_000
+        generate = [
+            make_gemini_response(function_calls=[("search_knowledge", {"query": "todo"})]),
+            make_gemini_response(text="Encontré muchas notas."),
+        ]
+        async with _agent(sample_settings, mock_bridge, generate=generate) as (agent, _):
+            assert await agent.process_turn("Busca todo") == "Encontré muchas notas."
+            (tool_msg,) = [m for m in agent._history if m["role"] == "tool"]
+
+        limit = sample_settings.max_tool_result_chars
+        assert tool_msg["content"].startswith("x" * limit)
+        assert len(tool_msg["content"]) < limit + 200
+        assert "recortado: 14000 caracteres omitidos" in tool_msg["content"]
+
+    def test_short_results_are_untouched_and_zero_disables_the_cap(
+        self, sample_settings: Settings, mock_bridge: MagicMock
+    ) -> None:
+        agent = TrokoAgent(sample_settings, mock_bridge)
+        assert agent._clip_tool_result("corto") == "corto"
+
+        sample_settings.max_tool_result_chars = 0
+        assert agent._clip_tool_result("y" * 50_000) == "y" * 50_000
+
+    def test_default_budget_is_about_1500_tokens(self, sample_settings: Settings) -> None:
+        assert sample_settings.max_tool_result_chars == 6000
 
 
 class TestHistoryIntegrity:

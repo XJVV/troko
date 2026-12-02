@@ -123,6 +123,8 @@ class Settings(BaseSettings):
     # --- LLM Cascade & Conversation Window ------------------------------
     llm_cascade: list[str] = Field(default_factory=lambda: list(DEFAULT_LLM_CASCADE))
     max_history_messages: int = 16
+    # Longest tool result kept in the history (~1,500 tokens); 0 disables the cap.
+    max_tool_result_chars: int = 6000
 
     # --- Audio ----------------------------------------------------------
     sample_rate: int = 16_000

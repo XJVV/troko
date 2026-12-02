@@ -18,13 +18,14 @@ def _write(path: Path, data: object) -> Path:
 
 
 def test_shipped_pc_control_json_is_valid() -> None:
+    """The file you edit for your own PC must keep validating (the app names are yours)."""
     policy = load_policy(PROJECT_ROOT / "pc-control.json")
 
-    assert policy.paths.allowed_roots == ["~"]
-    assert "~/Descargas" in policy.paths.organize_roots
-    assert {"obsidian", "vscode", "anki", "terminal", "navegador", "archivos"} <= set(policy.apps)
-    assert policy.apps["terminal"].process == ""  # a second terminal window is fine
-    assert policy.commands.allowed == {}
+    assert policy.paths.allowed_roots, "needs at least one folder to browse"
+    assert policy.paths.organize_roots, "needs at least one folder to organize"
+    assert policy.apps, "needs at least one app"
+    assert all(spec.command for spec in policy.apps.values())
+    assert policy.commands.allowed == {}  # no command execution until the second cut
 
 
 def test_missing_file_falls_back_to_a_browse_only_policy(tmp_path: Path) -> None:
