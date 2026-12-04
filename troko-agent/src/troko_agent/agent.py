@@ -311,22 +311,34 @@ class TrokoAgent:
         )
 
         results: list[tuple[PendingToolCall, str]] = []
-        for call in held.calls:
-            logger.warning("▶ Ejecutando acción confirmada: %s", self._describe(call))
-            raw = await self._bridge.call_tool(call.name, dict(call.args))
-            clipped = self._clip_tool_result(raw)
-            is_err = clipped.startswith("[ERROR]")
-            self._history.add_tool_result(call.id, call.name, clipped, is_error=is_err)
-            results.append((call, clipped))
+        try:
+            for call in held.calls:
+                logger.warning("▶ Ejecutando acción confirmada: %s", self._describe(call))
+                try:
+                    raw = await self._bridge.call_tool(call.name, dict(call.args))
+                    clipped = self._clip_tool_result(raw)
+                except Exception as exc:  # noqa: BLE001
+                    # A failed MCP call must not strand the agent in EXECUTING_TOOLS.
+                    # Keep exception details out of user-facing history and speech.
+                    logger.exception("Confirmed tool %s failed", call.name)
+                    clipped = f"[ERROR] Tool '{call.name}' failed: {type(exc).__name__}"
 
-        summary = _summarize_tool_results(results)
-        self._history.add_assistant_text(summary, provider_model="deterministic")
-        latency_ms = max(0, int((self._clock() - t0) * 1000))
-        await self._state_machine.transition(AgentState.IDLE)
-        await self._bus.publish(
-            AssistantTextEvent(text=summary, model_used="deterministic", latency_ms=latency_ms)
-        )
-        return summary
+                is_err = clipped.startswith("[ERROR]")
+                self._history.add_tool_result(call.id, call.name, clipped, is_error=is_err)
+                results.append((call, clipped))
+
+            summary = _summarize_tool_results(results)
+            self._history.add_assistant_text(summary, provider_model="deterministic")
+            latency_ms = max(0, int((self._clock() - t0) * 1000))
+            await self._bus.publish(
+                AssistantTextEvent(
+                    text=summary, model_used="deterministic", latency_ms=latency_ms
+                )
+            )
+            return summary
+        finally:
+            # Also runs on cancellation or unexpected bookkeeping/EventBus failures.
+            await self._state_machine.transition(AgentState.IDLE)
 
     # ── LLM multi-step turn execution ───────────────────────────────────
 
