@@ -43,6 +43,13 @@ _DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)(ms|h|m|s)")
 _DURATION_UNITS = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}
 _LIMIT_ZERO_RE = re.compile(r"limit:\s*0\b")
 _DAILY_MARKERS = ("perday", "per day", "(rpd)", "(tpd)", "daily")
+_RECOVERABLE_TOOL_ERROR_CODES = frozenset({"tool_use_failed"})
+_RECOVERABLE_TOOL_ERROR_MARKERS = (
+    "tool_use_failed",
+    "failed to call a function",
+    "tool call validation failed",
+    "failed_generation",
+)
 
 
 def parse_retry_delay(message: str) -> float | None:
@@ -73,12 +80,26 @@ class ProviderCallError(Exception):
     """Normalised error raised by a provider adapter."""
 
     def __init__(
-        self, status_code: int | None, message: str, *, retry_after: float | None = None
+        self,
+        status_code: int | None,
+        message: str,
+        *,
+        retry_after: float | None = None,
+        error_code: str | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.message = message
         self.retry_after = retry_after
+        self.error_code = error_code
+
+
+def _is_recoverable_tool_call_error(exc: ProviderCallError) -> bool:
+    """True for transient malformed-tool-call 400s that should rotate without cooldown."""
+    if exc.error_code and exc.error_code.casefold() in _RECOVERABLE_TOOL_ERROR_CODES:
+        return True
+    lower = exc.message.casefold()
+    return any(marker in lower for marker in _RECOVERABLE_TOOL_ERROR_MARKERS)
 
 
 @dataclass(frozen=True)
@@ -152,6 +173,7 @@ class LLMCascade:
     _DAILY_COOLDOWN = (3600.0, 6 * 3600.0)
     _UNAVAILABLE_COOLDOWN = 6 * 3600.0
     _TRANSIENT_COOLDOWN = 180.0
+    _INVALID_ARGUMENT_COOLDOWN = 300.0
 
     def __init__(
         self,
@@ -263,6 +285,21 @@ class LLMCascade:
                 candidate.key,
                 code,
             )
+        elif code == 400:
+            if _is_recoverable_tool_call_error(exc):
+                logger.warning(
+                    "⚠ %s falló al invocar herramienta (400 recuperable); rotando sin espera: %s",
+                    candidate.key,
+                    exc.message,
+                )
+            else:
+                self._set_cooldown(candidate.key, self._INVALID_ARGUMENT_COOLDOWN)
+                logger.warning(
+                    "⚠ %s rechazó la configuración/petición (400); pasa a espera %.0f s: %s",
+                    candidate.key,
+                    self._INVALID_ARGUMENT_COOLDOWN,
+                    exc.message,
+                )
         elif code in self._TRANSIENT_CODES or code is None:
             self._set_cooldown(candidate.key, self._TRANSIENT_COOLDOWN)
             logger.warning("⚠ %s falla (%s); pasa a espera breve", candidate.key, code)
@@ -450,9 +487,17 @@ class LLMCascade:
                 try:
                     response = await _invoke(include_thinking=False)
                 except genai_errors.APIError as retry_exc:
-                    raise ProviderCallError(retry_exc.code, str(retry_exc)) from retry_exc
+                    raise ProviderCallError(
+                        retry_exc.code,
+                        str(retry_exc),
+                        error_code=getattr(retry_exc, "status", None),
+                    ) from retry_exc
             else:
-                raise ProviderCallError(exc.code, str(exc)) from exc
+                raise ProviderCallError(
+                    exc.code,
+                    str(exc),
+                    error_code=getattr(exc, "status", None),
+                ) from exc
         except (TimeoutError, httpx.TimeoutException) as exc:
             raise ProviderCallError(504, f"Timeout en {model}") from exc
         except (httpx.HTTPError, OSError) as exc:
@@ -552,11 +597,23 @@ class LLMCascade:
                     retry_after = float(raw_ra)
                 except ValueError:
                     retry_after = None
+            err_code: str | None = None
             try:
-                err_msg = resp.json().get("error", {}).get("message", resp.text)
+                err_obj = resp.json().get("error", {})
+                if isinstance(err_obj, dict):
+                    raw_code = err_obj.get("code")
+                    err_code = str(raw_code) if raw_code else None
+                    err_msg = str(err_obj.get("message") or resp.text)
+                else:
+                    err_msg = resp.text
             except Exception:  # noqa: BLE001
                 err_msg = resp.text
-            raise ProviderCallError(resp.status_code, err_msg, retry_after=retry_after)
+            raise ProviderCallError(
+                resp.status_code,
+                err_msg,
+                retry_after=retry_after,
+                error_code=err_code,
+            )
 
         try:
             data = resp.json()

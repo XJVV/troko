@@ -25,6 +25,7 @@ from troko_agent.core.state_machine import (
 )
 from troko_agent.llm.canonical_history import CanonicalHistory, ToolCallPart
 from troko_agent.llm.cascade import LLMCascade, ProviderCallError
+from troko_agent.mcp.registry import normalize_tool_name
 
 if TYPE_CHECKING:
     from troko_agent.config import Settings
@@ -69,30 +70,31 @@ def _summarize_tool_results(results: list[tuple[PendingToolCall, str]]) -> str:
     ok_messages: list[str] = []
     errors: list[str] = []
     for call, output in results:
+        call_name = normalize_tool_name(call.name)
         data = _extract_json_dict(output)
         if output.startswith("[ERROR]") or (data is not None and data.get("ok") is False):
             err = (data or {}).get("error") or output.removeprefix("[ERROR]").strip()
             errors.append(str(err))
             continue
 
-        if call.name == "move_file" and data and data.get("moved"):
+        if call_name == "move_file" and data and data.get("moved"):
             ok_messages.append(f"Moví {data['moved']}.")
-        elif call.name == "trash_file" and data and data.get("trashed"):
+        elif call_name == "trash_file" and data and data.get("trashed"):
             ok_messages.append(f"Mandé {data['trashed']} a la papelera.")
-        elif call.name == "apply_organize" and data:
+        elif call_name == "apply_organize" and data:
             moved = int(data.get("moved", 0))
             ok_messages.append(
                 f"Listo, organicé {moved} archivo{'s' if moved != 1 else ''}."
             )
-        elif call.name == "undo_organize" and data:
+        elif call_name == "undo_organize" and data:
             restored = int(data.get("restored", 0))
             suffix = "s" if restored != 1 else ""
             ok_messages.append(
                 f"Deshice la organización y restauré {restored} archivo{suffix}."
             )
-        elif call.name == "undo_file_action" and data and data.get("restored"):
+        elif call_name == "undo_file_action" and data and data.get("restored"):
             ok_messages.append(f"Acción deshecha: restauré {data['restored']}.")
-        elif call.name == "confirm_study_record" and data:
+        elif call_name == "confirm_study_record" and data:
             ok_messages.append(
                 f"Registro de estudio guardado en {data.get('final_path', 'VitaOS')}."
             )
@@ -105,9 +107,9 @@ def _summarize_tool_results(results: list[tuple[PendingToolCall, str]]) -> str:
         return f"Completé {len(ok_messages)} acciones, pero hubo un error: {errors[0]}"
     if len(ok_messages) == 1:
         return ok_messages[0]
-    if all(c.name == "move_file" for c, _ in results):
+    if all(normalize_tool_name(c.name) == "move_file" for c, _ in results):
         return f"Listo, moví los {len(ok_messages)} archivos."
-    if all(c.name == "trash_file" for c, _ in results):
+    if all(normalize_tool_name(c.name) == "trash_file" for c, _ in results):
         return f"Listo, mandé los {len(ok_messages)} elementos a la papelera."
     return " ".join(ok_messages[:3])
 
@@ -363,13 +365,14 @@ class TrokoAgent:
 
                 if reply.tool_calls:
                     await self._state_machine.transition(AgentState.EXECUTING_TOOLS)
+                    normalized_calls, any_renamed = self._normalize_tool_calls(reply.tool_calls)
                     self._history.add_assistant_tool_calls(
-                        reply.tool_calls,
+                        normalized_calls,
                         text=reply.text,
                         provider_model=reply.source,
-                        google_raw_content=reply.raw_content,
+                        google_raw_content=None if any_renamed else reply.raw_content,
                     )
-                    for tc in reply.tool_calls:
+                    for tc in normalized_calls:
                         if tc.name == "apply_organize" and tc.arguments.get("plan_id"):
                             handled_plans.add(str(tc.arguments["plan_id"]))
                         elif tc.name == "discard_organize" and tc.arguments.get("plan_id"):
@@ -462,6 +465,22 @@ class TrokoAgent:
         if isinstance(specs, dict) and specs:
             return self._bridge
         return self._tools
+
+    @staticmethod
+    def _normalize_tool_calls(
+        calls: list[ToolCallPart],
+    ) -> tuple[list[ToolCallPart], bool]:
+        """Strip ``functions/`` prefixes from model-emitted tool calls."""
+        any_renamed = False
+        normalized: list[ToolCallPart] = []
+        for tc in calls:
+            clean = normalize_tool_name(tc.name)
+            if clean != tc.name:
+                any_renamed = True
+                normalized.append(tc.model_copy(update={"name": clean}))
+            else:
+                normalized.append(tc)
+        return normalized, any_renamed
 
     @staticmethod
     def _track_two_step_drafts(

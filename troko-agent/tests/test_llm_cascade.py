@@ -64,10 +64,11 @@ class TestCascadeConfig:
         self, cascade_settings: Settings
     ) -> None:
         resolved = [c.key for c in cascade_settings.resolve_llm_cascade()]
+        assert "google:gemini-3.5-flash-lite" not in resolved
         assert resolved == [
             "groq:openai/gpt-oss-120b",
-            "google:gemini-3.5-flash-lite",
             "google:gemini-3.1-flash-lite",
+            "google:gemini-2.5-flash-lite",
             "groq:qwen/qwen3.8-27b",
             "google:gemma-4-31b-it",
         ]
@@ -76,7 +77,7 @@ class TestCascadeConfig:
         assert sample_settings.groq_api_key is None
         resolved = [c.key for c in sample_settings.resolve_llm_cascade()]
         assert all(not key.startswith("groq:") for key in resolved)
-        assert resolved[0] == "google:gemini-3.5-flash-lite"
+        assert resolved[0] == "google:gemini-3.1-flash-lite"
         assert resolved[-1] == "google:gemma-4-31b-it"
 
     def test_explicit_gemini_model_override_is_promoted_first(
@@ -595,6 +596,90 @@ class TestOtherFailures:
             await agent.process_turn("Otra")
 
         assert models == ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"] * 2
+
+    @pytest.mark.asyncio
+    async def test_google_400_invalid_argument_sets_long_cooldown_for_multi_step_turn(
+        self, sample_settings: Settings, mock_bridge: MagicMock
+    ) -> None:
+        sample_settings.llm_cascade = ["google:gemma-4-31b-it", "google:gemini-2.5-flash-lite"]
+        clock = FakeClock()
+        called: list[str] = []
+        fallback_step = {"n": 0}
+
+        def generate(*, model: str, contents, config):
+            called.append(model)
+            if model == "gemma-4-31b-it":
+                raise genai_errors.ClientError(
+                    400,
+                    {
+                        "error": {
+                            "code": 400,
+                            "message": "Developer instruction is not enabled for models/gemma-4-31b-it",
+                            "status": "INVALID_ARGUMENT",
+                        }
+                    },
+                )
+            fallback_step["n"] += 1
+            if fallback_step["n"] <= 8:
+                return make_gemini_response(function_calls=[("get_tasks_today", {})])
+            return make_gemini_response(text="Completé los 8 pasos.")
+
+        async with _agent(sample_settings, mock_bridge, generate=generate, clock=clock) as (
+            agent,
+            _,
+        ):
+            reply = await agent.process_turn("Ejecuta 8 consultas")
+            assert reply == "Completé los 8 pasos."
+            # Failing model was tried ONCE, not 8 times across the 8 tool iterations.
+            assert called.count("gemma-4-31b-it") == 1
+            assert called.count("gemini-2.5-flash-lite") == 9
+            assert "google:gemma-4-31b-it" in agent.exhausted_models
+
+            # Still in 300s cooldown after 299s.
+            clock.now += 299
+            called.clear()
+            fallback_step["n"] = 8
+            assert await agent.process_turn("Otra") == "Completé los 8 pasos."
+            assert called == ["gemini-2.5-flash-lite"]
+
+            # Recovers after >300s.
+            clock.now += 2
+            called.clear()
+            fallback_step["n"] = 8
+            await agent.process_turn("Después")
+            assert called == ["gemma-4-31b-it", "gemini-2.5-flash-lite"]
+
+    @pytest.mark.asyncio
+    async def test_groq_non_tool_400_sets_long_cooldown_without_retrying(
+        self, cascade_settings: Settings, mock_bridge: MagicMock
+    ) -> None:
+        cascade_settings.llm_cascade = ["groq:qwen/qwen3.8-27b", "groq:openai/gpt-oss-120b"]
+        clock = FakeClock()
+        models: list[str] = []
+
+        def groq_handler(request: httpx.Request) -> httpx.Response:
+            model = json.loads(request.content)["model"]
+            models.append(model)
+            if model == "qwen/qwen3.8-27b":
+                return httpx.Response(
+                    400,
+                    json={
+                        "error": {
+                            "message": "Invalid argument: reasoning_effort unsupported",
+                            "code": "invalid_request_error",
+                        }
+                    },
+                )
+            return httpx.Response(200, json={"choices": [{"message": {"content": "Listo."}}]})
+
+        async with _agent(
+            cascade_settings, mock_bridge, groq_handler=groq_handler, clock=clock
+        ) as (agent, _):
+            assert await agent.process_turn("Hola") == "Listo."
+            assert "groq:qwen/qwen3.8-27b" in agent.exhausted_models
+            models.clear()
+            assert await agent.process_turn("Siguiente") == "Listo."
+            assert models == ["openai/gpt-oss-120b"]
 
     @pytest.mark.asyncio
     async def test_unexpected_error_text_is_never_returned_for_the_voice(

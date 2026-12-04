@@ -92,6 +92,14 @@ def _compact_description(text: str, max_chars: int = _COMPACT_DESC_MAX_CHARS) ->
     return cleaned[: max_chars - 1].rstrip() + "…"
 
 
+def normalize_tool_name(name: str) -> str:
+    """Strip an accidental ``functions/`` prefix emitted by some LLMs."""
+    cleaned = name.strip()
+    if cleaned.startswith("functions/"):
+        return cleaned[len("functions/") :]
+    return cleaned
+
+
 def _summarize_output(output: str, *, max_chars: int = 160) -> str:
     compact = " ".join(output.split())
     if len(compact) <= max_chars:
@@ -219,10 +227,10 @@ class ToolRegistry:
         return registered
 
     def requires_confirmation(self, name: str) -> bool:
-        return name in self._confirm
+        return normalize_tool_name(name) in self._confirm
 
     def server_for(self, name: str) -> str:
-        spec = self._specs.get(name)
+        spec = self._specs.get(normalize_tool_name(name))
         return spec.server_name if spec else "unknown"
 
     async def close(self) -> None:
@@ -426,27 +434,32 @@ class ToolRegistry:
 
     async def execute_tool(self, name: str, arguments: dict[str, Any]) -> ToolExecutionResult:
         """Invoke an MCP tool, emit ToolEvents on the EventBus, and never raise."""
-        server_name = self.server_for(name)
+        normalized_name = normalize_tool_name(name)
+        server_name = self.server_for(normalized_name)
         if not self._connections:
             msg = "[ERROR] MCP session not initialised."
             await self._bus.publish(
-                ToolEvent(tool=name, server=server_name, status="error", summary=msg)
+                ToolEvent(tool=normalized_name, server=server_name, status="error", summary=msg)
             )
-            return ToolExecutionResult(tool=name, server=server_name, output=msg, is_error=True)
+            return ToolExecutionResult(
+                tool=normalized_name, server=server_name, output=msg, is_error=True
+            )
 
-        route = self._routes.get(name)
+        route = self._routes.get(normalized_name)
         if route is None:
-            msg = f"[ERROR] Unknown tool: {name}"
+            msg = f"[ERROR] Unknown tool: {normalized_name}"
             await self._bus.publish(
-                ToolEvent(tool=name, server=server_name, status="error", summary=msg)
+                ToolEvent(tool=normalized_name, server=server_name, status="error", summary=msg)
             )
-            return ToolExecutionResult(tool=name, server=server_name, output=msg, is_error=True)
+            return ToolExecutionResult(
+                tool=normalized_name, server=server_name, output=msg, is_error=True
+            )
 
         conn, original_name = route
         server_name = conn.config.name
         await self._bus.publish(
             ToolEvent(
-                tool=name,
+                tool=normalized_name,
                 server=server_name,
                 status="running",
                 summary=_summarize_output(json.dumps(arguments, ensure_ascii=False)),
@@ -468,37 +481,41 @@ class ToolRegistry:
                 out = self._enrich_error(server_name, body)
                 await self._bus.publish(
                     ToolEvent(
-                        tool=name,
+                        tool=normalized_name,
                         server=server_name,
                         status="error",
                         summary=_summarize_output(out),
                     )
                 )
                 return ToolExecutionResult(
-                    tool=name, server=server_name, output=out, is_error=True
+                    tool=normalized_name, server=server_name, output=out, is_error=True
                 )
             await self._bus.publish(
                 ToolEvent(
-                    tool=name,
+                    tool=normalized_name,
                     server=server_name,
                     status="error" if is_err else "ok",
                     summary=_summarize_output(body),
                 )
             )
             return ToolExecutionResult(
-                tool=name, server=server_name, output=body, is_error=is_err
+                tool=normalized_name, server=server_name, output=body, is_error=is_err
             )
         except Exception as exc:  # noqa: BLE001
-            out = self._enrich_error(server_name, f"[ERROR] Tool '{name}' failed: {exc}")
+            out = self._enrich_error(
+                server_name, f"[ERROR] Tool '{normalized_name}' failed: {exc}"
+            )
             await self._bus.publish(
                 ToolEvent(
-                    tool=name,
+                    tool=normalized_name,
                     server=server_name,
                     status="error",
                     summary=_summarize_output(out),
                 )
             )
-            return ToolExecutionResult(tool=name, server=server_name, output=out, is_error=True)
+            return ToolExecutionResult(
+                tool=normalized_name, server=server_name, output=out, is_error=True
+            )
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
         """Convenience wrapper returning just the tool output string."""

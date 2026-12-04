@@ -15,7 +15,7 @@ from mcp.types import Tool as McpTool
 from mcp.types import ToolAnnotations
 from troko_agent.config import ConfigError, MCPServerConfig, Settings
 from troko_agent.core.events import EventBus, ToolEvent
-from troko_agent.mcp.registry import ToolRegistry, _Connection
+from troko_agent.mcp.registry import ToolRegistry, _Connection, normalize_tool_name
 
 
 def _attach(
@@ -561,3 +561,56 @@ class TestRequiresConfirmation:
         await registry.close()
 
         assert registry.requires_confirmation("trash_file") is False
+
+
+class TestNormalizeFunctionsPrefix:
+    def test_normalize_tool_name_strips_functions_prefix_only(self) -> None:
+        assert normalize_tool_name("functions/find_files") == "find_files"
+        assert normalize_tool_name("  functions/move_file  ") == "move_file"
+        assert normalize_tool_name("functions/pc__search") == "pc__search"
+        assert normalize_tool_name("find_files") == "find_files"
+
+    @pytest.mark.asyncio
+    async def test_call_tool_and_metadata_normalize_functions_prefix(
+        self, sample_settings
+    ) -> None:
+        bus = EventBus()
+        events: list[ToolEvent] = []
+        bus.subscribe("tool_event", events.append)
+        registry = ToolRegistry(sample_settings, event_bus=bus)
+
+        cfg = MCPServerConfig(name="pc", venv="/x/python", module="m", cwd="/x")
+        session = AsyncMock()
+        session.call_tool = AsyncMock(
+            return_value=MagicMock(
+                is_error=False,
+                content=[MagicMock(text='{"ok": true, "matches": []}')],
+            )
+        )
+        conn = _Connection(
+            cfg,
+            AsyncExitStack(),
+            session,
+            [
+                _mcp_tool("find_files", ToolAnnotations(read_only_hint=True)),
+                _mcp_tool("move_file", ToolAnnotations(destructive_hint=True)),
+            ],
+        )
+        registry._connections.append(conn)
+        registry._register(conn)
+
+        assert registry.requires_confirmation("functions/move_file") is True
+        assert registry.server_for("functions/find_files") == "pc"
+
+        out = await registry.call_tool(
+            "functions/find_files", {"query": "E.A.E.P", "root": "~/Documentos/VitaOS"}
+        )
+        assert '"ok": true' in out
+        session.call_tool.assert_awaited_once_with(
+            "find_files", {"query": "E.A.E.P", "root": "~/Documentos/VitaOS"}
+        )
+        assert [e.tool for e in events] == ["find_files", "find_files"]
+        assert [e.status for e in events] == ["running", "ok"]
+
+        err = await registry.call_tool("functions/inexistente", {})
+        assert err == "[ERROR] Unknown tool: inexistente"

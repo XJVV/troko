@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 import pytest
-from troko_agent.config import ConfigError, Settings
+from troko_agent.config import DEFAULT_LLM_CASCADE, ConfigError, Settings
 
 
 class TestSettingsDefaults:
@@ -212,6 +212,18 @@ class TestLlmCascadeSettings:
             "google:gemma-4-31b-it",  # a bare model name means Google
         ]
 
+    def test_default_cascade_excludes_invalid_gemini_35_flash_lite(
+        self, sample_settings: Settings
+    ) -> None:
+        assert "google:gemini-3.5-flash-lite" not in DEFAULT_LLM_CASCADE
+        resolved = [c.key for c in sample_settings.resolve_llm_cascade()]
+        assert "google:gemini-3.5-flash-lite" not in resolved
+        assert resolved == [
+            "google:gemini-3.1-flash-lite",
+            "google:gemini-2.5-flash-lite",
+            "google:gemma-4-31b-it",
+        ]
+
 
 class TestShippedServersJson:
     def test_lists_vitaos_and_pc_with_paths_relative_to_the_file(
@@ -256,6 +268,19 @@ class TestSystemPromptForPcControl:
         for tool in ("read_note", "read_text_file", "list_vault", "list_dir", "move_file"):
             assert tool in prompt
         assert "00 System" in prompt
+
+    def test_system_prompt_enforces_explicit_paths_scope_and_ok_true_verification(
+        self, sample_settings: Settings
+    ) -> None:
+        prompt = sample_settings.system_prompt
+        assert "mcp-pc-control" in prompt
+        assert "propose_organize" in prompt
+        assert "~/Documentos/VitaOS/E.A.E.P.pdf" in prompt
+        assert "~/Documentos/VitaOS/05 References/E.A.E.P.pdf" in prompt
+        assert "rutas explícitas completas" in prompt
+        assert "rutas relativas cortas" in prompt
+        assert "nunca ejecutes propose_organize sobre ~/Descargas" in prompt
+        assert "ok=True" in prompt
 
     def test_gateway_and_budget_defaults(self, sample_settings: Settings) -> None:
         assert sample_settings.ws_host == "127.0.0.1"

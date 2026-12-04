@@ -70,7 +70,7 @@ class TestLifecycle:
         finally:
             await ag.shutdown()
         request = mock_client.models.generate_content.call_args.kwargs
-        assert request["model"] == "gemini-3.5-flash-lite"
+        assert request["model"] == "gemini-3.1-flash-lite"
         assert request["config"].thinking_config.thinking_budget == 0
         assert request["config"].tools == mapped_tools
         assert "Troko" in request["config"].system_instruction
@@ -404,3 +404,106 @@ class TestRetries:
 
         assert "Álgebra" in result
         mock_bridge.call_tool.assert_called_once_with("get_tasks_today", {})
+
+
+class TestFunctionsPrefixNormalization:
+    @pytest.mark.asyncio
+    async def test_agent_normalizes_functions_prefix_before_dispatch_and_in_history(
+        self, agent, mock_bridge
+    ) -> None:
+        mock_bridge.call_tool.return_value = '{"ok": true, "matches": ["~/Documentos/VitaOS/E.A.E.P.pdf"]}'
+        agent._cascade._client.models.generate_content.side_effect = [
+            make_gemini_response(
+                function_calls=[
+                    ("functions/find_files", {"query": "E.A.E.P", "root": "~/Documentos/VitaOS"})
+                ]
+            ),
+            make_gemini_response(text="Encontré E.A.E.P.pdf en VitaOS."),
+        ]
+
+        result = await agent.process_turn("Busca E.A.E.P.pdf en VitaOS")
+
+        assert "E.A.E.P.pdf" in result
+        mock_bridge.requires_confirmation.assert_called_once_with("find_files")
+        mock_bridge.call_tool.assert_awaited_once_with(
+            "find_files", {"query": "E.A.E.P", "root": "~/Documentos/VitaOS"}
+        )
+        tool_call_msg = next(m for m in agent.history.messages if m.tool_calls)
+        tool_result_msg = next(m for m in agent.history.messages if m.tool_result is not None)
+        assert tool_call_msg.tool_calls[0].name == "find_files"
+        assert tool_call_msg.google_raw_content is None
+        assert tool_result_msg.tool_result.name == "find_files"
+
+    @pytest.mark.asyncio
+    async def test_agent_normalizes_functions_prefix_for_destructive_tool_confirmation(
+        self, agent, mock_bridge
+    ) -> None:
+        mock_bridge.requires_confirmation.side_effect = lambda name: name == "move_file"
+        mock_bridge.call_tool.return_value = (
+            '{"ok": true, "moved": "~/Documentos/VitaOS/05 References/E.A.E.P.pdf"}'
+        )
+        agent._cascade._client.models.generate_content.side_effect = [
+            make_gemini_response(
+                function_calls=[
+                    (
+                        "functions/move_file",
+                        {
+                            "src": "~/Documentos/VitaOS/E.A.E.P.pdf",
+                            "dst": "~/Documentos/VitaOS/05 References/E.A.E.P.pdf",
+                        },
+                    )
+                ]
+            ),
+            make_gemini_response(text="¿Muevo E.A.E.P.pdf a 05 References?"),
+        ]
+
+        r1 = await agent.process_turn("Mueve E.A.E.P.pdf a 05 References")
+        assert "¿Muevo" in r1
+        assert agent.state == AgentState.AWAITING_CONFIRMATION
+        assert agent.pending_actions == [
+            {
+                "name": "move_file",
+                "args": {
+                    "src": "~/Documentos/VitaOS/E.A.E.P.pdf",
+                    "dst": "~/Documentos/VitaOS/05 References/E.A.E.P.pdf",
+                },
+            }
+        ]
+        mock_bridge.call_tool.assert_not_awaited()
+
+        r2 = await agent.process_turn("Sí")
+        assert "Moví" in r2
+        mock_bridge.call_tool.assert_awaited_once_with(
+            "move_file",
+            {
+                "src": "~/Documentos/VitaOS/E.A.E.P.pdf",
+                "dst": "~/Documentos/VitaOS/05 References/E.A.E.P.pdf",
+            },
+        )
+
+    @pytest.mark.asyncio
+    async def test_agent_normalizes_functions_prefix_for_two_step_organize_tracking(
+        self, agent, mock_bridge
+    ) -> None:
+        mock_bridge.requires_confirmation.side_effect = lambda name: name == "apply_organize"
+        mock_bridge.call_tool.side_effect = [
+            '{"ok": true, "plan_id": "20261204-191500-abc123", "total_moves": 2}',
+            '{"ok": true, "moved": 2}',
+        ]
+        agent._cascade._client.models.generate_content.side_effect = [
+            make_gemini_response(
+                function_calls=[("functions/propose_organize", {"path": "~/Descargas"})]
+            ),
+            make_gemini_response(text="Tengo un plan de 2 movimientos. ¿Lo aplico?"),
+        ]
+
+        r1 = await agent.process_turn("Organiza Descargas")
+        assert "¿Lo aplico?" in r1
+        assert agent.pending_actions == [
+            {"name": "apply_organize", "args": {"plan_id": "20261204-191500-abc123"}}
+        ]
+        r2 = await agent.process_turn("Sí")
+        assert "2 archivos" in r2
+        mock_bridge.call_tool.assert_awaited_with(
+            "apply_organize", {"plan_id": "20261204-191500-abc123"}
+        )

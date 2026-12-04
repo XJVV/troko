@@ -21,8 +21,8 @@ DEFAULT_LLM_CASCADE: tuple[str, ...] = (
     # 1. Groq — gpt-oss-120b (1,000 RPD, automatic Prompt Caching saves 8K TPM / 200K TPD)
     "groq:openai/gpt-oss-120b",
     # 2. Google AI Studio — Flash-Lite pool (2 x 500 = 1,000 RPD, 250K TPM each)
-    "google:gemini-3.5-flash-lite",
     "google:gemini-3.1-flash-lite",
+    "google:gemini-2.5-flash-lite",
     # 3. Groq — qwen3.8-27b (1,000 RPD, non-reasoning mode)
     "groq:qwen/qwen3.8-27b",
     # 4. Google AI Studio — Gemma 4 31B (14,400 RPD emergency parachute)
@@ -171,10 +171,17 @@ class Settings(BaseSettings):
         "Para leer notas Markdown o archivos de texto usa read_note o read_text_file "
         "(NUNCA uses open_target para leer contenido). Para ver carpetas y subcarpetas "
         "usa list_vault o list_dir con depth=2. "
+        "Las herramientas move_file, find_files y propose_organize pertenecen a "
+        "mcp-pc-control y siempre requieren rutas explícitas completas "
+        "(ej. ~/Documentos/VitaOS/E.A.E.P.pdf -> "
+        "~/Documentos/VitaOS/05 References/E.A.E.P.pdf); nunca pases rutas relativas "
+        "cortas a move_file ni busques fuera de la carpeta solicitada. "
         "Cuando organices carpetas con estructura previa como ~/Documentos/VitaOS, "
         "inspecciona subcarpetas, lee las reglas en 00 System y mueve cada archivo "
         "con move_file a su carpeta real; reserva propose_organize solo para carpetas "
-        "sin estructura como ~/Descargas. "
+        "sin estructura como ~/Descargas, y nunca ejecutes propose_organize sobre "
+        "~/Descargas ni sobre todo el disco (~) si el usuario pide organizar archivos "
+        "dentro de VitaOS. "
         "En órdenes compuestas de varios pasos, ejecuta cada herramienta en secuencia "
         "hasta completar toda la petición. "
         "Cuando el sistema ejecute save_study_record y te devuelva un borrador, "
@@ -192,7 +199,10 @@ class Settings(BaseSettings):
         "Si una herramienta de VitaOS falla porque Obsidian está cerrado, abre obsidian "
         "con open_target o inspecciona ~/Documentos/VitaOS con list_dir/read_text_file. "
         "Para borrar usa trash_file (papelera, nunca definitivo). "
-        "No inventes rutas: si no sabes dónde está algo, usa find_files."
+        "No inventes rutas: si no sabes dónde está algo, usa find_files. "
+        "Nunca afirmes haber comprobado, encontrado o movido archivos sin haber "
+        "ejecutado previamente la herramienta MCP correspondiente en ese turno y "
+        "verificado que ok=True."
     )
 
     # --- Exit keywords --------------------------------------------------
