@@ -110,10 +110,17 @@ class GatewayServer:
         """Start the WebSocket server and subscribe to EventBus broadcasts."""
         if self._server is not None:
             return
-        if not (self._settings.ws_gui_token or self._settings.ws_hardware_token):
+        configured_tokens = [
+            token
+            for token in (self._settings.ws_gui_token, self._settings.ws_hardware_token)
+            if token
+        ]
+        if not configured_tokens:
             raise RuntimeError(
                 "WebSocket authentication is required: configure WS_GUI_TOKEN and/or WS_HARDWARE_TOKEN."
             )
+        if any(len(token) < 32 for token in configured_tokens):
+            raise RuntimeError("WebSocket authentication tokens must contain at least 32 characters.")
         self._unsubscribe = self._bus.subscribe_all(self._on_event)
         self._server = await serve(
             self._handle_connection,
