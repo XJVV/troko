@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import ipaddress
 import logging
+import ssl
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -46,6 +48,31 @@ if TYPE_CHECKING:
     from troko_agent.config import Settings
 
 logger = logging.getLogger(__name__)
+
+
+def _is_loopback_host(host: str) -> bool:
+    """Return whether a bind host is loopback-only."""
+    if host.casefold() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _build_tls_context(certfile: Any, keyfile: Any) -> ssl.SSLContext | None:
+    """Build a TLS server context when a certificate/key pair is configured."""
+    if certfile is None and keyfile is None:
+        return None
+    if certfile is None or keyfile is None:
+        raise RuntimeError("Configure both WS_TLS_CERTFILE and WS_TLS_KEYFILE for WSS.")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    try:
+        context.load_cert_chain(certfile=str(certfile), keyfile=str(keyfile))
+    except (OSError, ssl.SSLError) as exc:
+        raise RuntimeError(f"No se pudo cargar el certificado TLS del Gateway: {exc}") from exc
+    return context
 
 
 @dataclass
@@ -121,16 +148,27 @@ class GatewayServer:
             )
         if any(len(token) < 32 for token in configured_tokens):
             raise RuntimeError("WebSocket authentication tokens must contain at least 32 characters.")
+        tls_context = _build_tls_context(
+            self._settings.ws_tls_certfile, self._settings.ws_tls_keyfile
+        )
+        if not _is_loopback_host(self._settings.ws_host) and tls_context is None:
+            raise RuntimeError(
+                "El Gateway no puede exponerse en una interfaz externa sin TLS. "
+                "Configura WS_TLS_CERTFILE y WS_TLS_KEYFILE, o usa un proxy TLS "
+                "y mantén WS_HOST en 127.0.0.1."
+            )
+
         self._unsubscribe = self._bus.subscribe_all(self._on_event)
         self._server = await serve(
             self._handle_connection,
             self._settings.ws_host,
             self._settings.ws_port,
+            ssl=tls_context,
         )
         interval = self._settings.ws_heartbeat_interval
         if interval > 0:
             self._heartbeat_task = asyncio.create_task(self._heartbeat_loop(interval))
-        logger.info("WebSocket Gateway listening on ws://%s:%d", self._settings.ws_host, self.port)
+        logger.info("WebSocket Gateway listening on %s://%s:%d", "wss" if tls_context else "ws", self._settings.ws_host, self.port)
 
     async def stop(self) -> None:
         """Stop heartbeat, active turns/TTS streams, EventBus subscription, and server."""
