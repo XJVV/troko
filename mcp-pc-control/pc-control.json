@@ -1,6 +1,8 @@
 {
   "paths": {
-    "allowed_roots": ["~"],
+    "allowed_roots": [
+      "~"
+    ],
     "blocked_paths": [
       "~/.ssh",
       "~/.gnupg",
@@ -12,23 +14,71 @@
       "**/.obsidian"
     ],
     "organize_roots": [
-      "~/Descargas",
-      "~/Documentos",
-      "~/Escritorio"
+      "~"
     ],
-    "write_roots": ["~"]
+    "write_roots": [
+      "~"
+    ]
   },
   "apps": {
-    "anki": { "command": ["anki"], "confirm": false },
-    "antigravity": { "command": ["antigravity"], "confirm": false, "process": "" },
-    "editor": { "command": ["ghostty", "-e", "nvim"], "confirm": false, "process": "" },
-    "kicad": { "command": ["kicad"], "confirm": false, "process": "" },
-    "terminal": { "command": ["ghostty"], "confirm": false, "process": "" },
-    "navegador": { "command": ["helium"], "confirm": false, "process": "" },
-    "archivos": { "command": ["nautilus"], "confirm": false, "process": "" }
+    "anki": {
+      "command": [
+        "anki"
+      ],
+      "confirm": false
+    },
+    "antigravity": {
+      "command": [
+        "antigravity"
+      ],
+      "confirm": false,
+      "process": ""
+    },
+    "editor": {
+      "command": [
+        "ghostty",
+        "-e",
+        "nvim"
+      ],
+      "confirm": false,
+      "process": ""
+    },
+    "kicad": {
+      "command": [
+        "kicad"
+      ],
+      "confirm": false,
+      "process": ""
+    },
+    "terminal": {
+      "command": [
+        "ghostty"
+      ],
+      "confirm": false,
+      "process": ""
+    },
+    "navegador": {
+      "command": [
+        "helium"
+      ],
+      "confirm": false,
+      "process": ""
+    },
+    "archivos": {
+      "command": [
+        "nautilus"
+      ],
+      "confirm": false,
+      "process": ""
+    }
   },
   "targets": {
-    "uri_schemes": ["http", "https", "spotify", "mailto"],
+    "uri_schemes": [
+      "http",
+      "https",
+      "spotify",
+      "mailto"
+    ],
     "desktop_apps": true
   },
   "system": {
