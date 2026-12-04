@@ -149,6 +149,8 @@ class Settings(BaseSettings):
     ws_heartbeat_interval: float = 5.0
     ws_gui_token: str | None = None
     ws_hardware_token: str | None = None
+    ws_tls_certfile: Path | None = None
+    ws_tls_keyfile: Path | None = None
 
     # --- MCP servers ----------------------------------------------------
     mcp_servers_file: Path = Path("servers.json")
