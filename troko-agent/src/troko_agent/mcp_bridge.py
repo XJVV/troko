@@ -38,6 +38,21 @@ class _Connection:
     tools: list[Any] = field(default_factory=list)
 
 
+def _is_destructive(tool: Any) -> bool:
+    """True only if the server explicitly marked the tool with MCP's ``destructiveHint``.
+
+    (MCP's own default for an unmarked tool is "destructive"; we read it strictly so
+    that tools nobody annotated keep working without confirmation.)
+    """
+    annotations = getattr(tool, "annotations", None)
+    if annotations is None:
+        return False
+    return (
+        getattr(annotations, "destructive_hint", None) is True
+        or getattr(annotations, "destructiveHint", None) is True
+    )
+
+
 def _describe(exc: BaseException) -> str:
     """Short, readable text for an exception (unwraps anyio/asyncio groups)."""
     if isinstance(exc, BaseExceptionGroup):
@@ -55,6 +70,8 @@ class MCPBridge:
         self._connections: list[_Connection] = []
         # tool name exposed to Gemini -> (server connection, tool name on that server)
         self._routes: dict[str, tuple[_Connection, str]] = {}
+        # exposed names of the tools their server marked as destructive
+        self._confirm: set[str] = set()
         # server name -> why it could not start (filled by connect())
         self.failed_servers: dict[str, str] = {}
 
@@ -67,6 +84,8 @@ class MCPBridge:
         skipped, so the others keep working. Raises ``RuntimeError`` only when
         servers were enabled and none of them could start.
         """
+        if self._connections:  # connecting again means reconnecting, never a second set
+            await self.close()
         self.failed_servers = {}
         declarations: list[types.FunctionDeclaration] = []
         enabled = [server for server in self._servers if server.enabled]
@@ -119,6 +138,7 @@ class MCPBridge:
     def _register(self, conn: _Connection) -> list[types.FunctionDeclaration]:
         """Expose *conn*'s tools to Gemini, prefixing names that are already taken."""
         exposed_declarations: list[types.FunctionDeclaration] = []
+        destructive = {tool.name for tool in conn.tools if _is_destructive(tool)}
         for decl in self._map_tools(conn.tools)[0].function_declarations or []:
             original = decl.name or ""
             exposed = original
@@ -134,15 +154,22 @@ class MCPBridge:
                 )
                 continue
             self._routes[exposed] = (conn, original)
+            if original in destructive:
+                self._confirm.add(exposed)
             exposed_declarations.append(
                 decl if exposed == original else decl.model_copy(update={"name": exposed})
             )
         return exposed_declarations
 
+    def requires_confirmation(self, name: str) -> bool:
+        """Whether Troko must hold this tool call until the user confirms it."""
+        return name in self._confirm
+
     async def close(self) -> None:
         """Shut down every session and server subprocess, last opened first."""
         connections, self._connections = self._connections, []
         self._routes = {}
+        self._confirm = set()
         for conn in reversed(connections):
             try:
                 await conn.stack.aclose()

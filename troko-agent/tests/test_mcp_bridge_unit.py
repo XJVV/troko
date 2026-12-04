@@ -6,11 +6,13 @@ import json
 import os
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from google.genai import types
 from mcp.types import Tool as McpTool
+from mcp.types import ToolAnnotations
 
 from troko_agent.config import MCPServerConfig, Settings
 from troko_agent.mcp_bridge import MCPBridge, _Connection
@@ -308,11 +310,12 @@ class TestCallTool:
 # ── multi-server ───────────────────────────────────────────────────────
 
 
-def _mcp_tool(name: str) -> McpTool:
+def _mcp_tool(name: str, annotations: ToolAnnotations | None = None) -> McpTool:
     return McpTool(
         name=name,
         description=f"{name} tool",
         inputSchema={"type": "object", "properties": {}, "additionalProperties": False},
+        annotations=annotations,
     )
 
 
@@ -449,6 +452,19 @@ class TestMultiServer:
         assert opened == []
 
     @pytest.mark.asyncio
+    async def test_connecting_twice_reconnects_instead_of_duplicating_servers(self, multi) -> None:
+        bridge, opened, closed = multi(
+            [{"name": "vitaos"}, {"name": "pc"}], {"vitaos": ["a"], "pc": ["b"]}
+        )
+        await bridge.connect()
+        tools = await bridge.connect()
+
+        assert closed == ["pc", "vitaos"]  # the first set was shut down, newest first
+        assert opened == ["vitaos", "pc", "vitaos", "pc"]
+        assert len(bridge._connections) == 2
+        assert _names(tools) == ["a", "b"]  # still flat names: no self-collision prefixes
+
+    @pytest.mark.asyncio
     async def test_close_shuts_servers_down_in_reverse_order(self, multi) -> None:
         bridge, _, closed = multi(
             [{"name": "vitaos"}, {"name": "pc"}, {"name": "memory"}],
@@ -483,3 +499,63 @@ class TestMultiServer:
         sample_settings.mcp_servers_file = bad
         with pytest.raises(ConfigError):
             MCPBridge(sample_settings)
+
+
+
+# ── confirmation flag (MCP destructiveHint) ───────────────────────────
+
+
+class TestRequiresConfirmation:
+    @staticmethod
+    def _bridge(sample_settings, *tools: McpTool, server: str = "pc") -> MCPBridge:
+        bridge = MCPBridge(sample_settings)
+        cfg = MCPServerConfig(name=server, venv="/x/python", module="m", cwd="/x")
+        bridge._register(_Connection(cfg, AsyncExitStack(), AsyncMock(), list(tools)))
+        return bridge
+
+    def test_only_tools_the_server_explicitly_marked_destructive_need_confirmation(
+        self, sample_settings
+    ) -> None:
+        bridge = self._bridge(
+            sample_settings,
+            _mcp_tool("trash_file", ToolAnnotations(destructive_hint=True)),
+            _mcp_tool("list_dir"),  # no annotations at all
+            _mcp_tool("find_files", ToolAnnotations(read_only_hint=True)),
+            _mcp_tool("odd", ToolAnnotations(destructive_hint=False)),
+        )
+
+        assert bridge.requires_confirmation("trash_file") is True
+        for name in ("list_dir", "find_files", "odd", "inexistente"):
+            assert bridge.requires_confirmation(name) is False
+
+    def test_untyped_tool_objects_never_trigger_confirmation(self, sample_settings) -> None:
+        loose = SimpleNamespace(
+            name="x", description="d", input_schema=None, annotations=MagicMock()
+        )
+        bridge = self._bridge(sample_settings, loose)  # annotations is a MagicMock
+
+        assert not bridge._confirm
+
+    def test_the_flag_follows_the_exposed_name_when_a_collision_adds_a_prefix(
+        self, sample_settings
+    ) -> None:
+        bridge = MCPBridge(sample_settings)
+        for server, tool in (
+            ("vitaos", _mcp_tool("delete", None)),
+            ("pc", _mcp_tool("delete", ToolAnnotations(destructive_hint=True))),
+        ):
+            cfg = MCPServerConfig(name=server, venv="/x/python", module="m", cwd="/x")
+            bridge._register(_Connection(cfg, AsyncExitStack(), AsyncMock(), [tool]))
+
+        assert bridge.requires_confirmation("delete") is False  # vitaos's own, harmless
+        assert bridge.requires_confirmation("pc__delete") is True
+
+    @pytest.mark.asyncio
+    async def test_close_forgets_the_flags(self, sample_settings) -> None:
+        bridge = self._bridge(
+            sample_settings, _mcp_tool("trash_file", ToolAnnotations(destructive_hint=True))
+        )
+
+        await bridge.close()
+
+        assert bridge.requires_confirmation("trash_file") is False

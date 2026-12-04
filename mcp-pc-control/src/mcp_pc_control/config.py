@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import re
 from functools import lru_cache
 from pathlib import Path
 
@@ -52,8 +54,10 @@ class PathsPolicy(BaseModel):
     allowed_roots: list[str] = Field(default_factory=lambda: ["~"])
     blocked_paths: list[str] = Field(default_factory=list)
     organize_roots: list[str] = Field(default_factory=list)
+    # Where move_file / trash_file may act. Empty (the default) = they are disabled.
+    write_roots: list[str] = Field(default_factory=list)
 
-    @field_validator("allowed_roots", "organize_roots")
+    @field_validator("allowed_roots", "organize_roots", "write_roots")
     @classmethod
     def _roots(cls, values: list[str]) -> list[str]:
         return [_location(v) for v in values]
@@ -76,6 +80,37 @@ class AppSpec(BaseModel):
     process: str | None = None
 
 
+class TargetsPolicy(BaseModel):
+    """What ``open_target`` may open besides the aliases in ``apps``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # Only these URI schemes are handed to xdg-open ("spotify:search:..." -> Spotify).
+    uri_schemes: list[str] = Field(default_factory=lambda: ["http", "https", "spotify", "mailto"])
+    # Launch any installed graphical app by name (looked up in the .desktop files).
+    desktop_apps: bool = True
+
+    @field_validator("uri_schemes")
+    @classmethod
+    def _schemes(cls, values: list[str]) -> list[str]:
+        cleaned = [v.strip().lower().rstrip(":") for v in values]
+        for scheme in cleaned:
+            if not re.fullmatch(r"[a-z][a-z0-9+.-]*", scheme):
+                raise ValueError(f"{scheme!r} no es un esquema de URI válido")
+        return cleaned
+
+
+class SystemPolicy(BaseModel):
+    """Limits for volume and brightness (system_control)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_volume_percent: int = Field(default=100, ge=10, le=150)
+    volume_step_percent: int = Field(default=5, ge=1, le=30)
+    min_brightness_percent: int = Field(default=5, ge=1, le=50)  # never a black screen
+    brightness_step_percent: int = Field(default=10, ge=1, le=50)
+
+
 class CommandSpec(BaseModel):
     """A vetted command. Reserved: no tool runs these yet (second cut)."""
 
@@ -96,14 +131,19 @@ class PolicyConfig(BaseModel):
 
     paths: PathsPolicy = Field(default_factory=PathsPolicy)
     apps: dict[str, AppSpec] = Field(default_factory=dict)
+    targets: TargetsPolicy = Field(default_factory=TargetsPolicy)
+    system: SystemPolicy = Field(default_factory=SystemPolicy)
     commands: CommandsPolicy = Field(default_factory=CommandsPolicy)
 
 
 def safe_default_policy() -> PolicyConfig:
     """Used when pc-control.json is missing: browse-only, nothing can change or launch."""
     return PolicyConfig(
-        paths=PathsPolicy(allowed_roots=["~"], blocked_paths=[], organize_roots=[]),
+        paths=PathsPolicy(
+            allowed_roots=["~"], blocked_paths=[], organize_roots=[], write_roots=[]
+        ),
         apps={},
+        targets=TargetsPolicy(uri_schemes=[], desktop_apps=False),
         commands=CommandsPolicy(),
     )
 
@@ -143,6 +183,14 @@ class Settings(BaseSettings):
     pc_staging_dir: Path = PROJECT_ROOT / ".pc_staging"
     pc_history_dir: Path = PROJECT_ROOT / ".pc_history"
     pc_home: Path = Field(default_factory=Path.home)
+    # XDG trash used by trash_file (None -> $XDG_DATA_HOME/Trash or ~/.local/share/Trash).
+    pc_trash_dir: Path | None = None
+
+
+def default_trash_dir(home: Path) -> Path:
+    """The XDG home trash, the same one the file manager shows."""
+    data_home = os.environ.get("XDG_DATA_HOME")
+    return (Path(data_home) if data_home else home / ".local" / "share") / "Trash"
 
 
 @lru_cache(maxsize=1)

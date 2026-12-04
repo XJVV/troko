@@ -209,15 +209,21 @@ class TestShippedServersJson:
 
 
 class TestSystemPromptForPcControl:
-    def test_requires_confirmation_before_applying_an_organize_plan(
+    def test_tells_the_model_to_call_destructive_tools_and_let_the_system_ask(
         self, sample_settings: Settings
     ) -> None:
         prompt = sample_settings.system_prompt
-        assert "propose_organize" in prompt
-        assert "no ejecutes apply_organize ni discard_organize por tu cuenta" in prompt
+        assert "CONFIRMACIÓN REQUERIDA" in prompt
+        assert "llama a la herramienta directamente, sin preguntar antes" in prompt
+        assert "Tras propose_organize llama enseguida a apply_organize" in prompt
 
-    def test_tells_the_model_to_open_obsidian_when_vitaos_cannot_reach_it(
+    def test_points_each_job_to_its_tool(self, sample_settings: Settings) -> None:
+        prompt = sample_settings.system_prompt
+        for tool in ("open_target", "media_control", "system_control", "trash_file", "find_files"):
+            assert tool in prompt
+        assert "open_app" not in prompt  # renamed to open_target
+
+    def test_study_records_keep_their_own_confirmation_rule(
         self, sample_settings: Settings
     ) -> None:
-        assert "open_app" in sample_settings.system_prompt
         assert "No confirmes ni descartes por tu cuenta" in sample_settings.system_prompt

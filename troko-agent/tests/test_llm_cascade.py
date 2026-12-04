@@ -41,6 +41,7 @@ def mock_bridge() -> MagicMock:
     )
     bridge.call_tool = AsyncMock(return_value="Estudiar Álgebra")
     bridge.close = AsyncMock()
+    bridge.requires_confirmation = MagicMock(return_value=False)
     return bridge
 
 

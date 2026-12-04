@@ -10,7 +10,6 @@ Safety rules:
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import secrets
@@ -20,6 +19,13 @@ from pathlib import Path
 from typing import Any
 
 from mcp_pc_control.errors import PlanError, PolicyError
+from mcp_pc_control.fsutil import (
+    move_no_clobber,
+    read_json,
+    safe_component,
+    unique_path,
+    write_json,
+)
 from mcp_pc_control.policy import PathPolicy
 
 MAX_MOVES = 500
@@ -50,55 +56,6 @@ _EXT_TO_CATEGORY = {ext: cat for cat, exts in CATEGORY_EXTENSIONS.items() for ex
 def category_for(name: str) -> str:
     ext = os.path.splitext(name)[1].lstrip(".").lower()
     return _EXT_TO_CATEGORY.get(ext, OTHER)
-
-
-def _safe_component(name: str) -> bool:
-    return name not in ("", ".", "..") and "/" not in name and not name.startswith(".")
-
-
-def _unique(dst: Path, taken: set[Path]) -> Path:
-    """First free variant of *dst*: ``a.pdf``, ``a (1).pdf``, ``a (2).pdf``..."""
-    candidate, n = dst, 0
-    while os.path.lexists(candidate) or candidate in taken:
-        n += 1
-        candidate = dst.with_name(f"{dst.stem} ({n}){dst.suffix}")
-    return candidate
-
-
-def _move_no_clobber(src: Path, dst: Path) -> None:
-    """Move *src* to *dst* without ever overwriting an existing file."""
-    try:
-        os.link(src, dst)  # raises FileExistsError if dst exists
-    except FileExistsError:
-        raise
-    except OSError:
-        # Filesystem without hard links: best-effort check, then rename.
-        if os.path.lexists(dst):
-            raise FileExistsError(str(dst)) from None
-        os.rename(src, dst)
-        return
-    try:
-        os.unlink(src)
-    except OSError:
-        os.unlink(dst)  # never leave the file under two names
-        raise
-
-
-def _write_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
-
-
-def _read_json(path: Path) -> dict[str, Any]:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise PlanError("El archivo del plan está dañado.") from exc
-    if not isinstance(data, dict):
-        raise PlanError("El archivo del plan está dañado.")
-    return data
 
 
 class Organizer:
@@ -193,7 +150,7 @@ class Organizer:
             ):
                 skip(f"choca con algo llamado '{folder}'")
                 continue
-            dst = _unique(dest_dir / name, taken)
+            dst = unique_path(dest_dir / name, taken)
             taken.add(dst)
             moves.append({"src": str(root / name), "dst": str(dst), "folder": folder})
 
@@ -208,7 +165,7 @@ class Organizer:
             }
 
         plan_id = self._new_id()
-        _write_json(
+        write_json(
             self._staged(plan_id),
             {
                 "plan_id": plan_id,
@@ -264,9 +221,9 @@ class Organizer:
             ok = (
                 src.parent == root
                 and dst.parent.parent == root
-                and _safe_component(src.name)
-                and _safe_component(dst.name)
-                and _safe_component(dst.parent.name)
+                and safe_component(src.name)
+                and safe_component(dst.name)
+                and safe_component(dst.parent.name)
                 and not self.policy.is_blocked(src)
             )
             if not ok:
@@ -275,7 +232,7 @@ class Organizer:
 
         for created in data.get("created_dirs", []):
             path = Path(str(created))
-            if not (path.parent == root and _safe_component(path.name)):
+            if not (path.parent == root and safe_component(path.name)):
                 raise PlanError("El plan no es válido (parece modificado).")
         return root, clean
 
@@ -286,7 +243,7 @@ class Organizer:
         staged = self._staged(plan_id)
         if not staged.is_file():
             raise PlanError("No existe ese plan (¿ya se aplicó o se descartó?).")
-        data = _read_json(staged)
+        data = read_json(staged)
 
         if self._now() - float(data.get("created_at", 0)) > PLAN_TTL_SECONDS:
             staged.unlink(missing_ok=True)
@@ -313,15 +270,15 @@ class Organizer:
                     if not os.path.isdir(dest_dir):
                         os.mkdir(dest_dir)
                         created_dirs.append(str(dest_dir))
-                    final = _unique(dst, set())
-                    _move_no_clobber(src, final)
+                    final = unique_path(dst, set())
+                    move_no_clobber(src, final)
                 except OSError as exc:
                     skipped.append({"file": src.name, "reason": type(exc).__name__})
                     continue
                 moved.append({"src": str(src), "dst": str(final)})
         finally:
             if moved:
-                _write_json(
+                write_json(
                     self._history(data["plan_id"]),
                     {
                         "plan_id": data["plan_id"],
@@ -362,7 +319,7 @@ class Organizer:
         best: tuple[float, Path] | None = None
         for path in self.history_dir.glob("*.json") if self.history_dir.is_dir() else []:
             try:
-                data = _read_json(path)
+                data = read_json(path)
             except PlanError:
                 continue
             if data.get("undone_at") is None:
@@ -381,7 +338,7 @@ class Organizer:
                 raise PlanError("No hay historial de ese plan.")
         else:
             path = self._latest_applied()
-        data = _read_json(path)
+        data = read_json(path)
         if data.get("undone_at") is not None:
             raise PlanError("Ese plan ya se deshizo.")
 
@@ -396,7 +353,7 @@ class Organizer:
                 skipped.append({"file": src.name, "reason": "ya hay un archivo con ese nombre"})
             else:
                 try:
-                    _move_no_clobber(dst, src)
+                    move_no_clobber(dst, src)
                     restored += 1
                 except OSError as exc:
                     skipped.append({"file": dst.name, "reason": type(exc).__name__})
@@ -409,7 +366,7 @@ class Organizer:
                 pass
 
         data["undone_at"] = self._now()
-        _write_json(path, data)
+        write_json(path, data)
         return {
             "ok": True,
             "plan_id": data["plan_id"],

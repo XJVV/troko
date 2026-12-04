@@ -82,3 +82,44 @@ def test_settings_defaults_live_next_to_the_project() -> None:
     assert settings.pc_control_config == PROJECT_ROOT / "pc-control.json"
     assert settings.pc_staging_dir == PROJECT_ROOT / ".pc_staging"
     assert settings.pc_history_dir == PROJECT_ROOT / ".pc_history"
+
+
+class TestTargetsSystemAndWriteRoots:
+    def test_old_files_without_the_new_sections_still_validate(self, tmp_path: Path) -> None:
+        policy = load_policy(
+            _write(tmp_path / "p.json", {"paths": {"allowed_roots": ["~"]}, "apps": {}})
+        )
+
+        assert policy.paths.write_roots == []  # move/trash stay off until you opt in
+        assert policy.targets.uri_schemes == ["http", "https", "spotify", "mailto"]
+        assert policy.targets.desktop_apps is True
+        assert policy.system.max_volume_percent == 100
+        assert policy.system.min_brightness_percent == 5
+
+    def test_safe_default_cannot_modify_files_or_open_anything(self, tmp_path: Path) -> None:
+        policy = load_policy(tmp_path / "nope.json")
+
+        assert policy.paths.write_roots == []
+        assert policy.targets.uri_schemes == []
+        assert policy.targets.desktop_apps is False
+
+    def test_uri_schemes_are_normalized(self, tmp_path: Path) -> None:
+        path = _write(tmp_path / "p.json", {"targets": {"uri_schemes": ["HTTPS:", " Spotify "]}})
+
+        assert load_policy(path).targets.uri_schemes == ["https", "spotify"]
+
+    @pytest.mark.parametrize(
+        ("content", "fragment"),
+        [
+            ({"targets": {"uri_schemes": ["ht tp"]}}, "targets.uri_schemes"),
+            ({"targets": {"desktop_app": True}}, "targets.desktop_app"),
+            ({"system": {"max_volume_percent": 500}}, "system.max_volume_percent"),
+            ({"system": {"min_brightness_percent": 0}}, "system.min_brightness_percent"),
+            ({"paths": {"write_roots": ["Documentos"]}}, "paths.write_roots"),
+        ],
+    )
+    def test_invalid_values_are_reported(
+        self, tmp_path: Path, content: object, fragment: str
+    ) -> None:
+        with pytest.raises(ConfigError, match=fragment):
+            load_policy(_write(tmp_path / "p.json", content))

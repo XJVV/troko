@@ -18,6 +18,7 @@ def mock_bridge() -> AsyncMock:
     b.connect = AsyncMock(return_value=[types.Tool(function_declarations=[])])
     b.close = AsyncMock()
     b.call_tool = AsyncMock(return_value='{"ok": true}')
+    b.requires_confirmation = MagicMock(return_value=False)
     return b
 
 

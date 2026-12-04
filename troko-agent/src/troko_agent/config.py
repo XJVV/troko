@@ -167,12 +167,16 @@ class Settings(BaseSettings):
         "Cuando el sistema ejecute save_study_record y te devuelva un borrador, "
         "lee en voz alta un resumen del borrador y pregunta al usuario si lo "
         "confirma o lo descarta. No confirmes ni descartes por tu cuenta. "
-        "Cuando propose_organize te devuelva un plan, resume en una o dos oraciones "
-        "cuántos archivos moverías y a qué carpetas, y pregunta si lo aplica; "
-        "no ejecutes apply_organize ni discard_organize por tu cuenta. "
-        "Si una herramienta de VitaOS falla porque Obsidian está cerrado, usa open_app "
-        "con obsidian y reintenta. No inventes rutas: si no sabes dónde está algo, "
-        "usa find_files."
+        "Mover, mandar a la papelera, aplicar un plan de organizar o deshacer lo confirma "
+        "el sistema: llama a la herramienta directamente, sin preguntar antes. "
+        "El sistema la retiene y te devuelve CONFIRMACIÓN REQUERIDA; entonces pregunta al "
+        "usuario en una sola frase qué se va a hacer, y espera su respuesta. "
+        "Tras propose_organize llama enseguida a apply_organize; si el usuario no quiere, "
+        "usa discard_organize. Para abrir apps, carpetas o enlaces usa open_target; "
+        "para la música media_control; para volumen y brillo system_control. "
+        "Si una herramienta de VitaOS falla porque Obsidian está cerrado, abre obsidian "
+        "con open_target y reintenta. Para borrar usa trash_file (papelera, nunca "
+        "definitivo). No inventes rutas: si no sabes dónde está algo, usa find_files."
     )
 
     # --- Exit keywords --------------------------------------------------

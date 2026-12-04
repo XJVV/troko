@@ -107,3 +107,39 @@ def test_display_shortens_the_home_folder(policy: PathPolicy, home: Path) -> Non
     assert policy.display(home) == "~"
     assert policy.display(home / "Descargas" / "a.pdf") == "~/Descargas/a.pdf"
     assert policy.display(Path("/etc/hosts")) == "/etc/hosts"
+
+
+class TestWriteRoots:
+    def test_modifying_files_is_off_without_write_roots(
+        self, make_policy: Callable[..., PathPolicy], home: Path
+    ) -> None:
+        policy = make_policy(write=[])
+        (home / "a.txt").write_text("x")
+
+        assert policy.check("~/a.txt")  # reading is fine
+        with pytest.raises(PolicyError, match="write_roots"):
+            policy.check_write("~/a.txt")
+
+    def test_only_inside_the_write_roots_and_never_blocked_paths(
+        self, make_policy: Callable[..., PathPolicy], home: Path
+    ) -> None:
+        policy = make_policy(write=["~/Documentos"], blocked=["~/Documentos/privado"])
+        (home / "Documentos" / "privado").mkdir(parents=True)
+
+        assert policy.check_write("~/Documentos/a.txt") == home / "Documentos" / "a.txt"
+        with pytest.raises(PolicyError, match="fuera de las carpetas permitidas"):
+            policy.check_write("~/Descargas/a.txt")
+        with pytest.raises(PolicyError, match="bloqueada"):
+            policy.check_write("~/Documentos/privado/a.txt")
+
+    def test_protected_paths(self, make_policy: Callable[..., PathPolicy], home: Path) -> None:
+        policy = make_policy(write=["~"], organize=["~/Descargas"])
+        (home / "Documentos" / "Facturas").mkdir(parents=True)
+        (home / "Descargas").mkdir()
+        (home / "suelto.txt").write_text("x")
+
+        assert policy.is_protected(home)  # the root itself
+        assert policy.is_protected(home / "Documentos")  # first-level folder
+        assert policy.is_protected(home / "Descargas")
+        assert not policy.is_protected(home / "Documentos" / "Facturas")  # deeper folder
+        assert not policy.is_protected(home / "suelto.txt")  # a first-level FILE is fine

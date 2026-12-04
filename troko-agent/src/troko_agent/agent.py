@@ -8,6 +8,7 @@ import logging
 import math
 import re
 import time
+import unicodedata
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -23,6 +24,34 @@ if TYPE_CHECKING:
     from troko_agent.mcp_bridge import MCPBridge
 
 logger = logging.getLogger(__name__)
+
+# What a spoken "yes" can look like. Deliberately strict: every word must be one of these
+# and at least one must be a real affirmation, so "si mañana puedo" or "no, déjalo" never
+# count. (The model never decides whether the user confirmed; this rule does.)
+_YES_CORE = frozenset(
+    "si dale claro confirmo confirmado hazlo adelante procede ok okay vale aplicalo "
+    "correcto exacto afirmativo acuerdo".split()
+)
+_YES_FILLER = frozenset(
+    "por favor porfa que gracias ya muy bien esta de eso es asi lo quiero troko".split()
+)
+_MAX_PENDING = 10
+
+
+def _fold(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text)
+    return "".join(c for c in decomposed if not unicodedata.combining(c)).casefold()
+
+
+def reads_as_yes(text: str) -> bool:
+    """True if *text* is a short, unambiguous spoken or typed "yes"."""
+    tokens = re.findall(r"[a-z]+", _fold(text))
+    if not tokens or len(tokens) > 6:
+        return False
+    if not all(token in _YES_CORE or token in _YES_FILLER for token in tokens):
+        return False
+    return any(token in _YES_CORE for token in tokens)
+
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL)
 _GROQ_VOICE_GUARDRAIL = (
@@ -54,6 +83,15 @@ def _parse_retry_delay(message: str) -> float | None:
 
 @dataclass
 class _ToolCall:
+    id: str
+    name: str
+    args: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class _PendingCall:
+    """A destructive tool call held until the user says yes."""
+
     id: str
     name: str
     args: dict[str, Any]
@@ -136,6 +174,7 @@ class TrokoAgent:
         self._tools: list[types.Tool] = []
         self._initialized = False
         self._history: list[dict[str, Any]] = []
+        self._pending: list[_PendingCall] = []
         self._cooldown_until: dict[str, float] = {}
         self._active_candidate_key: str | None = None
 
@@ -143,6 +182,11 @@ class TrokoAgent:
     def active_model(self) -> str | None:
         """Identifier (``provider:model``) of the last candidate that responded."""
         return self._active_candidate_key
+
+    @property
+    def pending_actions(self) -> list[dict[str, Any]]:
+        """Actions held for the user's next answer (name and arguments)."""
+        return [{"name": call.name, "args": call.args} for call in self._pending]
 
     @property
     def exhausted_models(self) -> frozenset[str]:
@@ -156,6 +200,7 @@ class TrokoAgent:
         """Connect MCP bridge and initialise provider clients."""
         self._tools = await self._bridge.connect()
         self._history = []
+        self._pending = []
         self._cooldown_until = {}
         self._active_candidate_key = None
 
@@ -192,8 +237,20 @@ class TrokoAgent:
         if not self._initialized:
             return "Hubo un error con el agente: sesión no inicializada."
 
+        # A held action only counts for the very next user message, and only a clear
+        # "yes" runs it, with exactly the arguments that were held.
+        confirmed: list[_PendingCall] = []
+        if self._pending:
+            held, self._pending = self._pending, []
+            if reads_as_yes(user_text):
+                confirmed = held
+            else:
+                logger.warning("⏹ Acción pendiente descartada (no hubo confirmación)")
+
         self._history.append({"role": "user", "content": user_text})
         try:
+            if confirmed:
+                await self._run_confirmed(confirmed)
             for _ in range(self._MAX_FC_ITERATIONS):
                 reply = await self._send_with_cascade()
 
@@ -211,9 +268,13 @@ class TrokoAgent:
                         }
                     )
                     for tc in reply.tool_calls:
-                        tool_result = self._clip_tool_result(
-                            await self._bridge.call_tool(tc.name, tc.args)
-                        )
+                        if self._bridge.requires_confirmation(tc.name):
+                            self._hold(tc)
+                            tool_result = self._confirmation_notice(tc)
+                        else:
+                            tool_result = self._clip_tool_result(
+                                await self._bridge.call_tool(tc.name, tc.args)
+                            )
                         self._history.append(
                             {
                                 "role": "tool",
@@ -227,6 +288,8 @@ class TrokoAgent:
                 final_text = (reply.text or "").strip()
                 if not final_text:
                     return "(sin respuesta)"
+                if self._pending and "?" not in final_text:
+                    final_text += " ¿Lo confirmas?"  # never leave a held action unasked
                 self._history.append({"role": "assistant", "content": final_text})
                 return final_text
 
@@ -241,6 +304,43 @@ class TrokoAgent:
             self._close_failed_turn()
             logger.exception("Error inesperado en el turno")
             return self._GENERIC_ERROR_MESSAGE  # details go to the log, never to the voice
+
+    @staticmethod
+    def _describe(call: _ToolCall | _PendingCall) -> str:
+        return f"{call.name}({json.dumps(call.args, ensure_ascii=False)[:300]})"
+
+    def _hold(self, call: _ToolCall) -> None:
+        """Keep a destructive call for the user's answer instead of running it."""
+        already = any(p.name == call.name and p.args == call.args for p in self._pending)
+        if not already and len(self._pending) < _MAX_PENDING:
+            self._pending.append(_PendingCall(call.id, call.name, call.args))
+        logger.warning("⏸ Pendiente de confirmación: %s", self._describe(call))
+
+    def _confirmation_notice(self, call: _ToolCall) -> str:
+        return (
+            f"[CONFIRMACIÓN REQUERIDA] {self._describe(call)} NO se ha ejecutado todavía. "
+            "Pregunta al usuario en una sola frase si confirma, diciendo qué se va a hacer. "
+            "El sistema la ejecutará solo si responde que sí en su próximo mensaje; "
+            "no vuelvas a llamar a la herramienta."
+        )
+
+    async def _run_confirmed(self, calls: list[_PendingCall]) -> None:
+        """Run the actions the user just confirmed, exactly as they were held."""
+        self._history.append(
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": c.id, "name": c.name, "args": c.args} for c in calls],
+                "google_content": None,
+                "source": None,
+            }
+        )
+        for call in calls:
+            logger.warning("▶ Ejecutando acción confirmada: %s", self._describe(call))
+            result = self._clip_tool_result(await self._bridge.call_tool(call.name, call.args))
+            self._history.append(
+                {"role": "tool", "tool_call_id": call.id, "name": call.name, "content": result}
+            )
 
     def _clip_tool_result(self, text: str) -> str:
         """Cap a tool result before it enters the history (Groq's free tier is ~8k tokens/min)."""

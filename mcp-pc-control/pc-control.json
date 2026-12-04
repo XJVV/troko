@@ -15,7 +15,8 @@
       "~/Descargas",
       "~/Documentos",
       "~/Escritorio"
-    ]
+    ],
+    "write_roots": ["~"]
   },
   "apps": {
     "anki": { "command": ["anki"], "confirm": false },
@@ -23,6 +24,16 @@
     "terminal": { "command": ["ghostty"], "confirm": false, "process": "" },
     "navegador": { "command": ["helium"], "confirm": false, "process": "" },
     "archivos": { "command": ["nautilus"], "confirm": false, "process": "" }
+  },
+  "targets": {
+    "uri_schemes": ["http", "https", "spotify", "mailto"],
+    "desktop_apps": true
+  },
+  "system": {
+    "max_volume_percent": 100,
+    "volume_step_percent": 5,
+    "min_brightness_percent": 5,
+    "brightness_step_percent": 10
   },
   "commands": {
     "allowed": {}

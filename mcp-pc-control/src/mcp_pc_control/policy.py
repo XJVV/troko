@@ -25,6 +25,7 @@ class PathPolicy:
         self.home = Path(os.path.realpath(home))
         self.allowed_roots = [self._real(r) for r in paths.allowed_roots]
         self.organize_roots = [self._real(r) for r in paths.organize_roots]
+        self.write_roots = [self._real(r) for r in paths.write_roots]
         self._blocked_prefixes: list[Path] = []
         self._blocked_globs: list[list[str]] = []
         for pattern in (*BUILTIN_BLOCKED_PATHS, *paths.blocked_paths):
@@ -34,6 +35,10 @@ class PathPolicy:
                 self._blocked_prefixes.append(self._real(pattern))
 
     # ── resolving ───────────────────────────────────────────────────────
+
+    def expand(self, raw: str) -> Path:
+        """*raw* as an absolute path, without resolving symlinks."""
+        return self._expand(raw)
 
     def _expand(self, raw: str) -> Path:
         text = raw.strip()
@@ -73,6 +78,21 @@ class PathPolicy:
                 if all(fnmatchcase(parts[i + j], pattern[j]) for j in range(size)):
                     return True
         return False
+
+    def check_write(self, raw: str) -> Path:
+        """Like ``check`` but for changing files: only inside ``write_roots``."""
+        if not self.write_roots:
+            raise PolicyError(
+                "Mover o borrar archivos está desactivado: falta write_roots en pc-control.json."
+            )
+        return self.check(raw, roots=self.write_roots)
+
+    def is_protected(self, path: Path) -> bool:
+        """Roots and first-level folders must never be moved or trashed by a voice command."""
+        roots = {self.home, *self.allowed_roots, *self.organize_roots, *self.write_roots}
+        if path in roots:
+            return True
+        return path.parent in self.write_roots and path.is_dir()
 
     def check(self, raw: str, *, roots: list[Path] | None = None) -> Path:
         """Return the real path for *raw* or raise ``PolicyError`` if it is not allowed."""

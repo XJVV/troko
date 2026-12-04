@@ -23,12 +23,14 @@ def make_policy(home: Path) -> Callable[..., PathPolicy]:
         allowed: list[str] | None = None,
         blocked: list[str] | None = None,
         organize: list[str] | None = None,
+        write: list[str] | None = None,
     ) -> PathPolicy:
         return PathPolicy(
             PathsPolicy(
                 allowed_roots=["~"] if allowed is None else allowed,
                 blocked_paths=blocked or [],
                 organize_roots=["~/Descargas"] if organize is None else organize,
+                write_roots=["~"] if write is None else write,
             ),
             home,
         )
