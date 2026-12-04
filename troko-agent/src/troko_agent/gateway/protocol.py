@@ -148,7 +148,8 @@ def chunk_pcm_frames(
 
 class HelloMessage(BaseModel):
     type: Literal["hello"] = "hello"
-    role: ClientRole
+    role: Literal["gui", "hardware"]
+    token: str = Field(min_length=32, max_length=256)
     device_id: str = Field(min_length=1)
     capabilities: list[str] = Field(default_factory=list)
 

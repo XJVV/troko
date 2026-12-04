@@ -147,6 +147,8 @@ class Settings(BaseSettings):
     ws_host: str = "127.0.0.1"
     ws_port: int = 8765
     ws_heartbeat_interval: float = 5.0
+    ws_gui_token: str | None = None
+    ws_hardware_token: str | None = None
 
     # --- MCP servers ----------------------------------------------------
     mcp_servers_file: Path = Path("servers.json")
