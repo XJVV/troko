@@ -33,6 +33,18 @@ MIN_AGE_SECONDS = 60  # newer files may still be downloading
 PLAN_TTL_SECONDS = 24 * 3600
 _PLAN_ID = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{6}$")
 _PARTIAL_EXTENSIONS = frozenset({"part", "crdownload", "tmp", "download", "opdownload"})
+_STRUCTURED_VAULT_DIRS = frozenset(
+    {
+        "00 system",
+        "01 inbox",
+        "02 direction",
+        "03 projects",
+        "04 estudios",
+        "05 references",
+        "06 evidence",
+        "07 reviews",
+    }
+)
 
 OTHER = "Otros"
 CATEGORY_EXTENSIONS: dict[str, tuple[str, ...]] = {
@@ -91,6 +103,28 @@ class Organizer:
         stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(self._now()))
         return f"{stamp}-{secrets.token_hex(3)}"
 
+    def _cleanup_expired_plans(self, now: float) -> None:
+        if not self.staging_dir.is_dir():
+            return
+        for plan_file in self.staging_dir.glob("*.json"):
+            try:
+                data = read_json(plan_file)
+                if now - float(data.get("created_at", 0)) > PLAN_TTL_SECONDS:
+                    plan_file.unlink(missing_ok=True)
+            except (PlanError, OSError, TypeError, ValueError):
+                continue
+
+    @staticmethod
+    def _is_structured_vault(root: Path, entries: list[os.DirEntry[str]]) -> bool:
+        if os.path.lexists(root / ".obsidian"):
+            return True
+        dir_names = {
+            e.name.casefold()
+            for e in entries
+            if e.is_dir(follow_symlinks=False)
+        }
+        return len(dir_names & _STRUCTURED_VAULT_DIRS) >= 3
+
     # ── propose ─────────────────────────────────────────────────────────
 
     def propose(self, raw_path: str, by: str = "category") -> dict[str, Any]:
@@ -106,6 +140,7 @@ class Organizer:
             raise PlanError(f"No es una carpeta (o no existe): {raw_path}")
 
         now = self._now()
+        self._cleanup_expired_plans(now)
         skipped: dict[str, int] = {}
 
         def skip(reason: str) -> None:
@@ -113,6 +148,13 @@ class Organizer:
 
         with os.scandir(root) as it:
             entries = sorted(it, key=lambda e: e.name.casefold())
+
+        if self._is_structured_vault(root, entries):
+            raise PlanError(
+                "Esta carpeta tiene estructura de bóveda (como VitaOS); no uses "
+                "propose_organize por extensión. Inspecciona sus subcarpetas, lee las "
+                "notas de reglas (00 System) y mueve cada archivo con move_file a su carpeta real."
+            )
 
         candidates: list[tuple[str, float]] = []
         for entry in entries:
@@ -193,8 +235,8 @@ class Organizer:
             "truncated": truncated,
             "expires_in_hours": PLAN_TTL_SECONDS // 3600,
             "note": (
-                "NADA se ha movido todavía. Resume el plan al usuario en una o dos oraciones "
-                "y pregunta si lo aplica; solo entonces llama a apply_organize."
+                "NADA se ha movido todavía. Llama a apply_organize con este plan_id "
+                "para solicitar confirmación al usuario."
             ),
         }
 

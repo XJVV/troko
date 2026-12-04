@@ -66,14 +66,13 @@ def parse_llm_candidate(spec: str) -> LLMCandidate:
 class MCPServerConfig(BaseModel):
     """One MCP server that Troko launches over stdio."""
 
-    model_config = ConfigDict(extra="forbid")  # a typo like "enable" fails loudly
+    model_config = ConfigDict(extra="forbid")
 
-    # Also used as the tool-name prefix if two servers expose the same tool.
     name: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,23}$")
-    venv: Path  # interpreter, e.g. ../mcp-vitaos/.venv/bin/python
-    module: str = Field(min_length=1)  # run as ``python -m <module>``
+    venv: Path
+    module: str = Field(min_length=1)
     cwd: Path
-    src: Path | None = None  # exported as PYTHONPATH when set
+    src: Path | None = None
     enabled: bool = True
     env: dict[str, str] = Field(default_factory=dict)
 
@@ -106,20 +105,19 @@ class Settings(BaseSettings):
     gemini_model: str = "gemini-3.5-flash"
     gemini_thinking_budget: int = 0
     gemini_timeout: int = 30_000
-    # Total attempts per request (1 = no retry). Retries on transient 503/504
-    # are handled in TrokoAgent with a short exponential backoff.
     gemini_attempts: int = 3
 
     # --- Groq (optional secondary provider, OpenAI-compatible) ----------
     groq_api_key: str | None = None
     groq_base_url: str = "https://api.groq.com/openai/v1"
     groq_timeout: float = 20.0
+    groq_tpm_limit: int = 7500
 
     # --- LLM Cascade & Conversation Window ------------------------------
     llm_cascade: list[str] = Field(default_factory=lambda: list(DEFAULT_LLM_CASCADE))
     max_history_messages: int = 8
-    # Longest tool result kept in the history (~900 tokens); 0 disables the cap.
     max_tool_result_chars: int = 3500
+    max_tool_iterations: int = 12
 
     # --- Audio ----------------------------------------------------------
     sample_rate: int = 16_000
@@ -127,12 +125,13 @@ class Settings(BaseSettings):
     silence_threshold: float = 0.018
     silence_seconds: float = 1.1
     max_record_seconds: int = 15
+    listen_timeout_seconds: float = 10.0
+    min_speech_seconds: float = 0.1
 
     # --- Whisper --------------------------------------------------------
     whisper_model: str = "small"
     whisper_device: str = "cpu"
     whisper_compute_type: str = "int8"
-    # Domain vocabulary that biases Whisper toward proper nouns ("Troko", not "Elatro").
     whisper_initial_prompt: str = (
         "Troko, VitaOS, Obsidian, Inbox, KiCad, Antigravity, Ghostty, Helium, "
         "Neovim, Spotify, System of a Down, Toxicity, Chop Suey, proyectos, "
@@ -144,10 +143,12 @@ class Settings(BaseSettings):
     piper_model: Path = Path("models/piper/es_ES-davefx-medium.onnx")
     piper_length_scale: float = 0.88
 
+    # --- WebSocket Gateway (GUI & ESP32-S3) -----------------------------
+    ws_host: str = "127.0.0.1"
+    ws_port: int = 8765
+    ws_heartbeat_interval: float = 5.0
+
     # --- MCP servers ----------------------------------------------------
-    # servers.json lists every MCP server to launch (relative paths inside it
-    # are resolved against the file's own directory). If the file does not
-    # exist, Troko falls back to one "vitaos" server built from the fields below.
     mcp_servers_file: Path = Path("servers.json")
 
     # --- MCP VitaOS server (fallback when servers.json is absent) --------
@@ -165,6 +166,15 @@ class Settings(BaseSettings):
         "fonéticos comunes sin pedir aclaración si la intención es clara "
         "(por ejemplo: kitkat o cicad -> kicad; antigra vita -> antigravity; "
         "chapsui -> Chop Suey; totsisiri -> Toxicity). "
+        "Para leer notas Markdown o archivos de texto usa read_note o read_text_file "
+        "(NUNCA uses open_target para leer contenido). Para ver carpetas y subcarpetas "
+        "usa list_vault o list_dir con depth=2. "
+        "Cuando organices carpetas con estructura previa como ~/Documentos/VitaOS, "
+        "inspecciona subcarpetas, lee las reglas en 00 System y mueve cada archivo "
+        "con move_file a su carpeta real; reserva propose_organize solo para carpetas "
+        "sin estructura como ~/Descargas. "
+        "En órdenes compuestas de varios pasos, ejecuta cada herramienta en secuencia "
+        "hasta completar toda la petición. "
         "Cuando el sistema ejecute save_study_record y te devuelva un borrador, "
         "lee en voz alta un resumen del borrador y pregunta al usuario si lo "
         "confirma o lo descarta. No confirmes ni descartes por tu cuenta. "
@@ -178,8 +188,9 @@ class Settings(BaseSettings):
         "Al abrir spotify:search:..., solo se muestran los resultados en Spotify "
         "sin iniciar reproducción automática: dilo claro y no afirmes que ya suena. "
         "Si una herramienta de VitaOS falla porque Obsidian está cerrado, abre obsidian "
-        "con open_target y reintenta. Para borrar usa trash_file (papelera, nunca "
-        "definitivo). No inventes rutas: si no sabes dónde está algo, usa find_files."
+        "con open_target o inspecciona ~/Documentos/VitaOS con list_dir/read_text_file. "
+        "Para borrar usa trash_file (papelera, nunca definitivo). "
+        "No inventes rutas: si no sabes dónde está algo, usa find_files."
     )
 
     # --- Exit keywords --------------------------------------------------
@@ -200,8 +211,6 @@ class Settings(BaseSettings):
         """Return the ordered, deduplicated list of active LLM candidates."""
         parsed = [parse_llm_candidate(spec) for spec in self.llm_cascade]
 
-        # If gemini_model was explicitly overridden from the legacy default,
-        # promote it to the head of the cascade so user/.env overrides win.
         explicit_gemini = self.gemini_model.strip()
         if explicit_gemini and explicit_gemini != "gemini-3.5-flash":
             parsed = [LLMCandidate(provider="google", model=explicit_gemini), *parsed]
@@ -226,11 +235,7 @@ class Settings(BaseSettings):
         return active
 
     def load_mcp_servers(self) -> list[MCPServerConfig]:
-        """Return the MCP servers to launch, validated.
-
-        Raises ``ConfigError`` with a readable message if ``servers.json``
-        exists but is malformed.
-        """
+        """Return the MCP servers to launch, validated."""
         path = self.mcp_servers_file
         if not path.is_file():
             return [

@@ -164,6 +164,32 @@ class TestPropose:
         with pytest.raises(PolicyError, match="bloqueada"):
             organizer.propose("~/.ssh")
 
+    def test_refuses_blind_extension_organize_on_obsidian_or_vitaos_vaults(
+        self, make_policy: Callable[..., PathPolicy], tmp_path: Path, home: Path, touch: Touch
+    ) -> None:
+        vault = home / "Documentos" / "VitaOS"
+        (vault / ".obsidian").mkdir(parents=True)
+        (vault / "00 System").mkdir()
+        (vault / "05 References").mkdir()
+        touch(vault / "E.T.pdf", "pdf")
+        organizer = Organizer(make_policy(organize=["~"]), tmp_path / "s", tmp_path / "h")
+
+        with pytest.raises(PlanError, match="move_file"):
+            organizer.propose("~/Documentos/VitaOS")
+
+    def test_refuses_blind_extension_organize_on_numbered_vitaos_structure(
+        self, make_policy: Callable[..., PathPolicy], tmp_path: Path, home: Path, touch: Touch
+    ) -> None:
+        vault = home / "Documentos" / "MiVault"
+        (vault / "00 System").mkdir(parents=True)
+        (vault / "01 Inbox").mkdir()
+        (vault / "05 References").mkdir()
+        touch(vault / "E.T.pdf", "pdf")
+        organizer = Organizer(make_policy(organize=["~"]), tmp_path / "s", tmp_path / "h")
+
+        with pytest.raises(PlanError, match="move_file"):
+            organizer.propose("~/Documentos/MiVault")
+
 
 class TestApply:
     def _propose(self, organizer: Organizer, downloads: Path, touch: Touch) -> str:

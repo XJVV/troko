@@ -1,10 +1,14 @@
+import json
 import logging
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
 from fastmcp import FastMCP
+from pydantic import BaseModel
 
 from mcp_vitaos.config import get_settings
+from mcp_vitaos.models.common import ObsidianAPIError, VitaOSToolError
 from mcp_vitaos.models.inbox import InboxCaptureInput
 from mcp_vitaos.models.projects import ProjectStatusInput
 from mcp_vitaos.models.search import SearchInput
@@ -14,10 +18,14 @@ from mcp_vitaos.models.study import (
     StudyRecordInput,
     StudySessionInput,
 )
+from mcp_vitaos.models.vault import ReadNoteInput, VaultListInput
 from mcp_vitaos.obsidian_client import ObsidianClient
 from mcp_vitaos.tools.inbox import capture_inbox as domain_capture_inbox
 from mcp_vitaos.tools.projects import get_project_status as domain_get_project_status
 from mcp_vitaos.tools.search import search_knowledge as domain_search_knowledge
+from mcp_vitaos.tools.study import (
+    cleanup_stale_records,
+)
 from mcp_vitaos.tools.study import (
     confirm_study_record as domain_confirm_study_record,
 )
@@ -31,8 +39,12 @@ from mcp_vitaos.tools.study import (
     start_study_session as domain_start_study_session,
 )
 from mcp_vitaos.tools.tasks import get_tasks_today as domain_get_tasks_today
+from mcp_vitaos.tools.vault import list_vault as domain_list_vault
+from mcp_vitaos.tools.vault import read_note as domain_read_note
 
 logger = logging.getLogger("mcp_vitaos")
+
+READ_ONLY = {"readOnlyHint": True, "destructiveHint": False}
 
 _client: ObsidianClient | None = None
 
@@ -48,9 +60,54 @@ def get_client() -> ObsidianClient:
     return _client
 
 
+async def _run_tool(call: Callable[[], Awaitable[BaseModel]]) -> str:
+    """Execute a domain coroutine and turn expected Obsidian/domain errors into actionable JSON."""
+    try:
+        res = await call()
+        return res.model_dump_json(indent=2)
+    except ObsidianAPIError as exc:
+        if exc.status_code == 0:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error_code": "obsidian_unreachable",
+                    "error": "Obsidian Local REST API no responde (¿está cerrado?).",
+                    "hint": (
+                        "Abre 'obsidian' con open_target y reintenta, o usa list_dir / "
+                        "read_text_file sobre ~/Documentos/VitaOS."
+                    ),
+                },
+                ensure_ascii=False,
+            )
+        return json.dumps(
+            {
+                "ok": False,
+                "error_code": f"obsidian_{exc.status_code}",
+                "error": exc.message,
+                "vault_path": exc.vault_path,
+            },
+            ensure_ascii=False,
+        )
+    except VitaOSToolError as exc:
+        return json.dumps(
+            {
+                "ok": False,
+                "error_code": "tool_error",
+                "tool": exc.tool_name,
+                "error": exc.detail,
+            },
+            ensure_ascii=False,
+        )
+
+
 @asynccontextmanager
 async def app_lifespan(server: FastMCP) -> AsyncIterator[None]:
-    # Startup: ensure client is instantiated and verify connectivity
+    settings = get_settings()
+    if settings.staging_dir is not None:
+        records_dir = settings.staging_dir / "study_records"
+        if records_dir.is_dir():
+            cleanup_stale_records(records_dir, max_age_hours=24)
+
     client = get_client()
     try:
         await client.get_status()
@@ -63,7 +120,6 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[None]:
     try:
         yield
     finally:
-        # Shutdown: close client connections
         global _client
         if _client is not None:
             await _client.close()
@@ -73,47 +129,58 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[None]:
 mcp = FastMCP("MCP VitaOS", lifespan=app_lifespan)
 
 
+@mcp.tool(annotations=READ_ONLY)
+async def list_vault(path: str = "", depth: int = 2, max_entries: int = 120) -> str:
+    """List folders and notes in the VitaOS vault (empty path = vault root)."""
+    client = get_client()
+    inp = VaultListInput(path=path, depth=depth, max_entries=max_entries)
+    return await _run_tool(lambda: domain_list_vault(inp, client))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def read_note(path: str, max_chars: int = 6000, offset: int = 0) -> str:
+    """Read a Markdown note from VitaOS (resolves names like 'Architecture.md')."""
+    client = get_client()
+    inp = ReadNoteInput(path=path, max_chars=max_chars, offset=offset)
+    return await _run_tool(lambda: domain_read_note(inp, client))
+
+
 @mcp.tool()
 async def capture_inbox(title: str, body: str = "", context: str = "") -> str:
     """Capture a new note or idea into 01 Inbox/."""
     client = get_client()
     inp = InboxCaptureInput(title=title, body=body, context=context)
-    res = await domain_capture_inbox(inp, client)
-    return res.model_dump_json(indent=2)
+    return await _run_tool(lambda: domain_capture_inbox(inp, client))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def get_tasks_today() -> str:
-    """Get all pending tasks due today or scheduled on or before today."""
+    """Get pending tasks due today or scheduled on/before today."""
     client = get_client()
-    res = await domain_get_tasks_today(client)
-    return res.model_dump_json(indent=2)
+    return await _run_tool(lambda: domain_get_tasks_today(client))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def get_project_status(project_name: str) -> str:
-    """Get the current status, metadata, and tasks of a project in 03 Projects/."""
+    """Get status, metadata and tasks of a project in 03 Projects/."""
     client = get_client()
     inp = ProjectStatusInput(project_name=project_name)
-    res = await domain_get_project_status(inp, client)
-    return res.model_dump_json(indent=2)
+    return await _run_tool(lambda: domain_get_project_status(inp, client))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def search_knowledge(query: str, max_results: int = 10) -> str:
     """Search notes and references across the VitaOS vault."""
     client = get_client()
     inp = SearchInput(query=query, max_results=max_results)
-    res = await domain_search_knowledge(inp, client)
-    return res.model_dump_json(indent=2)
+    return await _run_tool(lambda: domain_search_knowledge(inp, client))
 
 
 @mcp.tool()
 async def start_study_session(subject: str, duration_minutes: int = 25) -> str:
     """Start a timed study session for a subject."""
     inp = StudySessionInput(subject=subject, duration_minutes=duration_minutes)
-    res = await domain_start_study_session(inp)
-    return res.model_dump_json(indent=2)
+    return await _run_tool(lambda: domain_start_study_session(inp))
 
 
 @mcp.tool()
@@ -129,7 +196,7 @@ async def save_study_record(
     next_step: str = "",
     session_id: str | None = None,
 ) -> str:
-    """Save a study record to the staging area for user confirmation."""
+    """Save a study record draft to staging for user confirmation."""
     client = get_client()
     settings = get_settings()
     inp = StudyRecordInput(
@@ -144,8 +211,7 @@ async def save_study_record(
         next_step=next_step,
         session_id=session_id,
     )
-    res = await domain_save_study_record(inp, settings, client)
-    return res.model_dump_json(indent=2)
+    return await _run_tool(lambda: domain_save_study_record(inp, settings, client))
 
 
 @mcp.tool()
@@ -154,16 +220,14 @@ async def confirm_study_record(staging_path: str) -> str:
     client = get_client()
     settings = get_settings()
     inp = ConfirmStudyRecordInput(staging_path=staging_path)
-    res = await domain_confirm_study_record(inp, settings, client)
-    return res.model_dump_json(indent=2)
+    return await _run_tool(lambda: domain_confirm_study_record(inp, settings, client))
 
 
 @mcp.tool()
 async def discard_study_record(staging_path: str) -> str:
     """Discard and delete a staged draft study record."""
     inp = DiscardStudyRecordInput(staging_path=staging_path)
-    res = await domain_discard_study_record(inp)
-    return res.model_dump_json(indent=2)
+    return await _run_tool(lambda: domain_discard_study_record(inp))
 
 
 if __name__ == "__main__":

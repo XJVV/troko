@@ -152,6 +152,10 @@ def open_target(
 
         if _DESKTOP_ID.match(text):
             exe = which(text) or which(text.lower())
+            if exe is None and which is shutil.which:
+                local_candidate = policy.home / ".local" / "bin" / text.lower()
+                if local_candidate.is_file() and os.access(local_candidate, os.X_OK):
+                    exe = str(local_candidate)
             if exe is not None:
                 code = _spawn([exe], popen, wait=_LAUNCH_WAIT_SECONDS)
                 if code not in (None, 0):

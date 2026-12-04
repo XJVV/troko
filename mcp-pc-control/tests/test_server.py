@@ -15,6 +15,7 @@ ALL_TOOLS = {
     "media_control",
     "system_control",
     "list_dir",
+    "read_text_file",
     "find_files",
     "move_file",
     "trash_file",
@@ -82,12 +83,17 @@ async def test_list_and_find_return_json(
     runtime: server.Runtime, home: Path, touch: Callable[..., Path]
 ) -> None:
     touch(home / "Documentos" / "informe.pdf")
+    touch(home / "Documentos" / "nota.md", "# Hola\nContenido")
 
     listing = json.loads(await server.list_dir("~/Documentos"))
+    tree = json.loads(await server.list_dir("~", depth=2))
     found = json.loads(await server.find_files("informe"))
+    read = json.loads(await server.read_text_file("~/Documentos/nota.md"))
 
     assert listing["ok"] and listing["entries"][0]["name"] == "informe.pdf"
+    assert tree["ok"] and any(e.get("relative_path") == "Documentos/nota.md" for e in tree["entries"])
     assert found["ok"] and found["results"][0]["path"] == "~/Documentos/informe.pdf"
+    assert read["ok"] and read["content"] == "# Hola\nContenido"
 
 
 @pytest.mark.asyncio

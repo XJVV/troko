@@ -23,6 +23,7 @@ from mcp_pc_control.errors import UserFacingError
 from mcp_pc_control.fileops import FileActions
 from mcp_pc_control.files import find_files as domain_find_files
 from mcp_pc_control.files import list_dir as domain_list_dir
+from mcp_pc_control.files import read_text_file as domain_read_text_file
 from mcp_pc_control.media import media_control as domain_media_control
 from mcp_pc_control.organize import Organizer
 from mcp_pc_control.policy import PathPolicy
@@ -84,16 +85,12 @@ mcp = FastMCP("mcp-pc-control")
 # ── open things ─────────────────────────────────────────────────────────
 
 
+READ_ONLY = {"readOnlyHint": True, "destructiveHint": False}
+
+
 @mcp.tool()
 async def open_target(target: str, confirmed: bool = False) -> str:
-    """Open an app, a file/folder or a link on the user's PC.
-
-    'target' can be an app name as people say it ('obsidian', 'spotify', 'calculadora'),
-    a folder or document path ('~/Descargas', '~/Documentos/tesis.pdf') or a link
-    ('https://...', 'spotify:search:bad bunny'). Installed apps are found by name; if several
-    match, the result lists the options: ask the user which one. Use this when a VitaOS tool
-    fails because Obsidian is closed: open it, then retry the tool.
-    """
+    """Open an app, folder/file in GUI, or URI ('spotify:search:...', 'https://...')."""
     return await _respond(
         lambda rt: domain_open_target(
             target,
@@ -107,71 +104,54 @@ async def open_target(target: str, confirmed: bool = False) -> str:
 
 @mcp.tool()
 async def media_control(action: str, player: str | None = None) -> str:
-    """Control whatever is playing (Spotify, a browser video...).
-
-    action: play, pause, play_pause, stop, next, previous, status, now_playing, list_players.
-    'now_playing' returns artist, title and album. 'player' is optional (e.g. 'spotify').
-    """
+    """Control playback: play, pause, play_pause, stop, next, previous, status, now_playing."""
     return await _respond(lambda rt: domain_media_control(action, player))
 
 
 @mcp.tool()
 async def system_control(action: str, value: int | None = None) -> str:
-    """Change the PC's volume or screen brightness.
-
-    action: volume_get, volume_set, volume_up, volume_down, mute, unmute, toggle_mute,
-    brightness_get, brightness_set, brightness_up, brightness_down.
-    'value' is a percentage (0-100) for *_set, or the step for *_up / *_down.
-    """
+    """Control volume or brightness (volume_*/mute/unmute/brightness_*)."""
     return await _respond(lambda rt: domain_system_control(action, value, rt.system))
 
 
 # ── files ───────────────────────────────────────────────────────────────
 
 
-@mcp.tool()
-async def list_dir(path: str = "~") -> str:
-    """List the files and folders inside a folder (names only, never file contents).
-
-    Use '~' for the home folder, e.g. '~/Descargas'. Hidden and protected items are omitted.
-    """
-    return await _respond(lambda rt: domain_list_dir(rt.policy, path))
+@mcp.tool(annotations=READ_ONLY)
+async def list_dir(path: str = "~", depth: int = 1) -> str:
+    """List files/folders in 'path' (depth=1..4 for subfolder trees). Names and metadata only."""
+    return await _respond(lambda rt: domain_list_dir(rt.policy, path, depth=depth))
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
+async def read_text_file(path: str, max_chars: int = 6000, offset: int = 0) -> str:
+    """Read a .md, .txt, .json, .yaml or source file safely (no binaries)."""
+    return await _respond(
+        lambda rt: domain_read_text_file(rt.policy, path, max_chars=max_chars, offset=offset)
+    )
+
+
+@mcp.tool(annotations=READ_ONLY)
 async def find_files(query: str, root: str = "~", max_results: int = 20) -> str:
-    """Find files and folders whose NAME contains every word of the query (accent-insensitive).
-
-    Searches inside 'root' (default: the home folder). Returns names and locations only.
-    """
+    """Find files and folders whose name contains every word of query (accent-insensitive)."""
     return await _respond(lambda rt: domain_find_files(rt.policy, query, root, max_results))
 
 
 @mcp.tool(annotations=DESTRUCTIVE)
 async def move_file(src: str, dst: str) -> str:
-    """Move or rename a file or folder.
-
-    To move INTO a folder (even a new one) end 'dst' with '/', e.g. '~/Documentos/Facturas/'.
-    Without the trailing slash 'dst' is the new full path of the file (a rename).
-    Never overwrites. Needs the user's confirmation: call it directly and Troko will hold it
-    and ask the user. Can be undone with undo_file_action.
-    """
+    """Move or rename a file/folder (end dst with '/' for a folder). Requires confirmation."""
     return await _respond(lambda rt: rt.files.move(src, dst))
 
 
 @mcp.tool(annotations=DESTRUCTIVE)
 async def trash_file(path: str) -> str:
-    """Send a file or folder to the trash (recoverable). Never deletes permanently.
-
-    Needs the user's confirmation: call it directly and Troko will hold it and ask the user.
-    Can be undone with undo_file_action.
-    """
+    """Send a file or folder to XDG trash (never deletes permanently). Requires confirmation."""
     return await _respond(lambda rt: rt.files.trash(path))
 
 
 @mcp.tool(annotations=DESTRUCTIVE)
 async def undo_file_action(action_id: str | None = None) -> str:
-    """Undo the last move_file / trash_file (or the one with the given action_id)."""
+    """Undo the last move_file or trash_file action."""
     return await _respond(lambda rt: rt.files.undo(action_id))
 
 
@@ -180,30 +160,29 @@ async def undo_file_action(action_id: str | None = None) -> str:
 
 @mcp.tool()
 async def propose_organize(path: str, by: str = "category") -> str:
-    """Draft a plan to tidy a folder into sub-folders. This moves NOTHING.
+    """Draft a bulk plan by category/date for folders like ~/Descargas. This moves NOTHING.
 
-    by='category' groups files by type (Imágenes, PDF, Documentos...); by='date' groups
-    them by month. After this, call apply_organize with the plan_id right away: Troko holds
-    that call and asks the user to confirm. Call discard_organize if the user declines.
+    Not for Obsidian vaults (use list_dir + read_text_file + move_file).
+    Call apply_organize right away after this.
     """
     return await _respond(lambda rt: rt.organizer.propose(path, by))
 
 
 @mcp.tool(annotations=DESTRUCTIVE)
 async def apply_organize(plan_id: str) -> str:
-    """Execute a plan from propose_organize. Troko asks the user to confirm before it runs."""
+    """Execute a plan from propose_organize (held for confirmation)."""
     return await _respond(lambda rt: rt.organizer.apply(plan_id))
 
 
 @mcp.tool()
 async def discard_organize(plan_id: str) -> str:
-    """Throw away a plan from propose_organize without moving anything."""
+    """Discard a staged plan from propose_organize without moving anything."""
     return await _respond(lambda rt: rt.organizer.discard(plan_id))
 
 
 @mcp.tool(annotations=DESTRUCTIVE)
 async def undo_organize(plan_id: str | None = None) -> str:
-    """Put files back where they were after an applied plan (the latest one if no id given)."""
+    """Undo the last applied organize plan."""
     return await _respond(lambda rt: rt.organizer.undo(plan_id))
 
 
