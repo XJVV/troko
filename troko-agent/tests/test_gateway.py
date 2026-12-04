@@ -34,6 +34,9 @@ from websockets.exceptions import ConnectionClosed
 
 from tests.conftest import make_gemini_response
 
+GUI_TEST_TOKEN = GUI_TEST_TOKEN
+HARDWARE_TEST_TOKEN = HARDWARE_TEST_TOKEN
+
 
 class TestBinaryAudioProtocol:
     def test_header_is_4_bytes_little_endian_and_payload_is_1024_bytes(self) -> None:
@@ -86,7 +89,7 @@ class TestBinaryAudioProtocol:
                 {
                     "type": "hello",
                     "role": "hardware",
-                            "token": "hardware-test-token-" + "h" * 32,
+                    "token": HARDWARE_TEST_TOKEN,
                     "device_id": "troko-desk-s3-01",
                     "capabilities": ["audio_in_16k", "audio_out_16k", "oled_128x64", "ws2812_16"],
                 }
@@ -102,8 +105,8 @@ def ws_agent(sample_settings) -> TrokoAgent:
     sample_settings.ws_host = "127.0.0.1"
     sample_settings.ws_port = 0  # ephemeral port in tests
     sample_settings.ws_heartbeat_interval = 0.0  # disable periodic timer noise unless tested
-    sample_settings.ws_gui_token = "gui-test-token-" + "g" * 32
-    sample_settings.ws_hardware_token = "hardware-test-token-" + "h" * 32
+    sample_settings.ws_gui_token = GUI_TEST_TOKEN
+    sample_settings.ws_hardware_token = HARDWARE_TEST_TOKEN
 
     bridge = AsyncMock()
     bridge.connect = AsyncMock(return_value=[types.Tool(function_declarations=[])])
@@ -148,6 +151,22 @@ class TestGatewayServerLoopback:
         finally:
             await gw.stop()
 
+
+    @pytest.mark.asyncio
+    async def test_gateway_rejects_binary_audio_before_authentication(
+        self, ws_agent: TrokoAgent, sample_settings
+    ) -> None:
+        gw = GatewayServer(ws_agent, sample_settings)
+        await gw.start()
+        try:
+            async with ws_connect(f"ws://127.0.0.1:{gw.port}") as ws:
+                await ws.send(pack_audio_frame(STREAM_MIC_IN, FLAG_BOS | FLAG_EOS, 0, b"\\x00" * 32))
+                with pytest.raises(ConnectionClosed) as exc_info:
+                    await asyncio.wait_for(ws.recv(), timeout=2.0)
+                assert exc_info.value.code == 4401
+        finally:
+            await gw.stop()
+
     @pytest.mark.asyncio
     async def test_gateway_rejects_role_spoofing_with_another_roles_token(
         self, ws_agent: TrokoAgent, sample_settings
@@ -168,6 +187,16 @@ class TestGatewayServerLoopback:
                 assert gw.clients == []
         finally:
             await gw.stop()
+
+
+    @pytest.mark.asyncio
+    async def test_gateway_refuses_short_authentication_tokens(
+        self, ws_agent: TrokoAgent, sample_settings
+    ) -> None:
+        sample_settings.ws_gui_token = "too-short"
+        gw = GatewayServer(ws_agent, sample_settings)
+        with pytest.raises(RuntimeError, match="at least 32 characters"):
+            await gw.start()
 
     @pytest.mark.asyncio
     async def test_gateway_refuses_to_start_without_any_auth_token(
@@ -214,7 +243,7 @@ class TestGatewayServerLoopback:
                         {
                             "type": "hello",
                             "role": "hardware",
-                            "token": "hardware-test-token-" + "h" * 32,
+                            "token": HARDWARE_TEST_TOKEN,
                             "device_id": "troko-desk-s3-01",
                             "capabilities": ["audio_in_16k", "audio_out_16k", "oled_128x64"],
                         }
@@ -225,7 +254,7 @@ class TestGatewayServerLoopback:
                         {
                             "type": "hello",
                             "role": "gui",
-                            "token": "gui-test-token-" + "g" * 32,
+                            "token": GUI_TEST_TOKEN,
                             "device_id": "fedora-overlay-01",
                             "capabilities": ["ui"],
                         }
@@ -287,8 +316,12 @@ class TestGatewayServerLoopback:
         try:
             async with ws_connect(url) as gui_ws:
                 await gui_ws.send(
-                    json.dumps({"type": "hello", "role": "gui",
-                            "token": "gui-test-token-" + "g" * 32, "device_id": "gui-1"})
+                    json.dumps({
+                        "type": "hello",
+                        "role": "gui",
+                        "token": GUI_TEST_TOKEN,
+                        "device_id": "gui-1",
+                    })
                 )
                 await asyncio.wait_for(gui_ws.recv(), timeout=2.0)  # IDLE snapshot
 
@@ -328,7 +361,7 @@ class TestGatewayServerLoopback:
             async with ws_connect(url) as gui_ws:
                 await gui_ws.send(
                     json.dumps({"type": "hello", "role": "gui",
-                            "token": "gui-test-token-" + "g" * 32, "device_id": "gui-1"})
+                            "token": GUI_TEST_TOKEN, "device_id": "gui-1"})
                 )
                 await asyncio.wait_for(gui_ws.recv(), timeout=2.0)
 
@@ -408,7 +441,7 @@ class TestGatewayServerLoopback:
                         {
                             "type": "hello",
                             "role": "hardware",
-                            "token": "hardware-test-token-" + "h" * 32,
+                            "token": HARDWARE_TEST_TOKEN,
                             "device_id": "s3",
                             "capabilities": ["audio_in_16k", "audio_out_16k"],
                         }
