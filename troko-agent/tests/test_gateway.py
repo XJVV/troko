@@ -28,7 +28,7 @@ from troko_agent.gateway.protocol import (
     should_deliver_to_role,
     unpack_audio_frame,
 )
-from troko_agent.gateway.ws_server import GatewayServer
+from troko_agent.gateway.ws_server import GatewayServer, _build_tls_context
 from websockets.asyncio.client import connect as ws_connect
 from websockets.exceptions import ConnectionClosed
 
@@ -133,6 +133,34 @@ async def _recv_until(ws, predicate, *, timeout: float = 3.0) -> list:
             return received
     raise TimeoutError(f"Did not satisfy predicate; received={received!r}")
 
+
+class TestGatewayTLS:
+    @pytest.mark.asyncio
+    async def test_external_bind_requires_tls(self, ws_agent: TrokoAgent, sample_settings) -> None:
+        sample_settings.ws_host = "0.0.0.0"
+        gw = GatewayServer(ws_agent, sample_settings)
+        with pytest.raises(RuntimeError, match="sin TLS"):
+            await gw.start()
+
+    @pytest.mark.asyncio
+    async def test_tls_certificate_and_key_must_be_configured_together(
+        self, ws_agent: TrokoAgent, sample_settings, tmp_path
+    ) -> None:
+        sample_settings.ws_tls_certfile = tmp_path / "cert.pem"
+        gw = GatewayServer(ws_agent, sample_settings)
+        with pytest.raises(RuntimeError, match="both WS_TLS_CERTFILE and WS_TLS_KEYFILE"):
+            await gw.start()
+
+    def test_tls_context_loads_certificate_and_enforces_tls_12(self, monkeypatch, tmp_path) -> None:
+        context = MagicMock()
+        factory = MagicMock(return_value=context)
+        monkeypatch.setattr("troko_agent.gateway.ws_server.ssl.SSLContext", factory)
+        result = _build_tls_context(tmp_path / "cert.pem", tmp_path / "key.pem")
+        assert result is context
+        assert context.minimum_version.name == "TLSv1_2"
+        context.load_cert_chain.assert_called_once_with(
+            certfile=str(tmp_path / "cert.pem"), keyfile=str(tmp_path / "key.pem")
+        )
 
 class TestGatewayServerLoopback:
     @pytest.mark.asyncio
