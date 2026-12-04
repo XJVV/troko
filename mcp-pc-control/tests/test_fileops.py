@@ -411,3 +411,33 @@ class TestUndo:
 
         assert record["kind"] == "move" and record["undone_at"] is None
         assert record["src"] == str(home / "a.txt") and record["dst"] == str(home / "b.txt")
+
+class TestIdempotencyAndRecovery:
+    def test_replayed_move_fails_safely_without_duplicate_or_overwrite(
+        self, actions: FileActions, home: Path, touch: Touch
+    ) -> None:
+        touch(home / "Descargas" / "reporte.txt", "contenido original")
+        first = actions.move("~/Descargas/reporte.txt", "~/Documentos/reporte.txt")
+        recovered = FileActions(actions.policy, actions.history_dir.parent, actions.trash_dir)
+
+        # A retry after a lost response must not create a second copy or overwrite.
+        with pytest.raises(PlanError, match="No existe"):
+            recovered.move("~/Descargas/reporte.txt", "~/Documentos/reporte.txt")
+        assert not (home / "Descargas/reporte.txt").exists()
+        assert (home / "Documentos/reporte.txt").read_text() == "contenido original"
+        assert first["action_id"]
+
+    def test_undo_recovers_persisted_action_after_recreating_file_actions(
+        self, actions: FileActions, home: Path, touch: Touch
+    ) -> None:
+        touch(home / "Descargas" / "informe.txt", "datos")
+        moved = actions.move("~/Descargas/informe.txt", "~/Documentos/informe.txt")
+
+        restarted = FileActions(actions.policy, actions.history_dir.parent, actions.trash_dir)
+        result = restarted.undo(moved["action_id"])
+
+        assert result["restored"] == "~/Descargas/informe.txt"
+        assert (home / "Descargas/informe.txt").read_text() == "datos"
+        assert not (home / "Documentos/informe.txt").exists()
+        with pytest.raises(PlanError, match="ya se deshizo"):
+            restarted.undo(moved["action_id"])
