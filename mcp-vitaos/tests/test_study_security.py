@@ -284,3 +284,65 @@ class TestDestinationSegmentValidation:
                 client,
             )
         assert not put_route.called
+
+
+
+class TestStudyRecordFrontmatterValidation:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "frontmatter",
+        [
+            "type: note\nstudy: Systems\nperiod: C1\nsubject: Algebra",
+            "study: Systems\nperiod: C1\nsubject: Algebra",
+            "type: study-record\nperiod: C1\nsubject: Algebra",
+            "type: study-record\nstudy: Systems\nsubject: Algebra",
+            "type: study-record\nstudy: Systems\nperiod: C1",
+        ],
+    )
+    async def test_confirm_rejects_wrong_type_or_missing_required_fields(
+        self,
+        mock_client: tuple[ObsidianClient, respx.MockRouter],
+        sample_settings: Settings,
+        frontmatter: str,
+    ) -> None:
+        client, respx_mock = mock_client
+        records = _records_dir(sample_settings)
+        staged = records / "invalid-record.md"
+        staged.write_text(f"---\n{frontmatter}\n---\n# Not a valid study record\n", encoding="utf-8")
+        put_route = respx_mock.put(url__regex=r".*").mock(return_value=httpx.Response(204))
+
+        with pytest.raises(ValueError, match="Invalid study record"):
+            await confirm_study_record(
+                ConfirmStudyRecordInput(staging_path=str(staged)),
+                sample_settings,
+                client,
+            )
+
+        assert staged.exists()
+        assert not put_route.called
+
+    @pytest.mark.asyncio
+    async def test_confirm_rejects_non_markdown_staging_file(
+        self,
+        mock_client: tuple[ObsidianClient, respx.MockRouter],
+        sample_settings: Settings,
+    ) -> None:
+        client, respx_mock = mock_client
+        records = _records_dir(sample_settings)
+        staged = records / "record.txt"
+        staged.write_text(
+            "---\ntype: study-record\nstudy: Systems\nperiod: C1\nsubject: Algebra\n---\n",
+            encoding="utf-8",
+        )
+        put_route = respx_mock.put(url__regex=r".*").mock(return_value=httpx.Response(204))
+
+        with pytest.raises(ValueError, match="only Markdown"):
+            await confirm_study_record(
+                ConfirmStudyRecordInput(staging_path=str(staged)),
+                sample_settings,
+                client,
+            )
+
+        assert staged.exists()
+        assert not put_route.called
+
