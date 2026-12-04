@@ -118,6 +118,23 @@ class FileActions:
             {"action_id": action_id, "at": self._now(), "undone_at": None, **record},
         )
 
+    # ── mkdir ───────────────────────────────────────────────────────────
+
+    def create_directory(self, raw: str) -> dict[str, Any]:
+        """Create a directory (and missing parents) inside write_roots."""
+        expanded = self.policy.expand(raw)
+        if os.path.islink(expanded):
+            raise PlanError("Es un enlace simbólico; no puedo crear una carpeta ahí.")
+        target = self.policy.check_write(raw)
+        if os.path.lexists(target) and not target.is_dir():
+            raise PlanError(f"Ya existe un archivo con ese nombre: {self.policy.display(target)}")
+        created = self._ensure_parent(target)
+        return {
+            "path": self.policy.display(target),
+            "created": bool(created),
+            "created_dirs": [self.policy.display(Path(p)) for p in created],
+        }
+
     # ── move ────────────────────────────────────────────────────────────
 
     def move(self, src_raw: str, dst_raw: str) -> dict[str, Any]:

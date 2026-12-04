@@ -171,7 +171,7 @@ class Settings(BaseSettings):
         "Para leer notas Markdown o archivos de texto usa read_note o read_text_file "
         "(NUNCA uses open_target para leer contenido). Para ver carpetas y subcarpetas "
         "usa list_vault o list_dir con depth=2. "
-        "Las herramientas move_file, find_files y propose_organize pertenecen a "
+        "Las herramientas create_directory, move_file, find_files y propose_organize pertenecen a "
         "mcp-pc-control y siempre requieren rutas explícitas completas "
         "(ej. ~/Documentos/VitaOS/E.A.E.P.pdf -> "
         "~/Documentos/VitaOS/05 References/E.A.E.P.pdf); nunca pases rutas relativas "

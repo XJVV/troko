@@ -137,6 +137,12 @@ async def find_files(query: str, root: str = "~", max_results: int = 20) -> str:
     return await _respond(lambda rt: domain_find_files(rt.policy, query, root, max_results))
 
 
+@mcp.tool()
+async def create_directory(path: str) -> str:
+    """Create a folder (including missing parent folders) inside allowed write roots."""
+    return await _respond(lambda rt: rt.files.create_directory(path))
+
+
 @mcp.tool(annotations=DESTRUCTIVE)
 async def move_file(src: str, dst: str) -> str:
     """Move or rename a file/folder (end dst with '/' for a folder). Requires confirmation."""

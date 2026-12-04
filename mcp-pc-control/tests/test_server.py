@@ -17,6 +17,7 @@ ALL_TOOLS = {
     "list_dir",
     "read_text_file",
     "find_files",
+    "create_directory",
     "move_file",
     "trash_file",
     "undo_file_action",

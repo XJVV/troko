@@ -31,7 +31,7 @@ class TestRegression1RealMCPDiscoveryAndMarkdownReading:
         google_tools = await registry.connect()
         try:
             assert registry.failed_servers == {}
-            assert registry.server_tool_counts == {"vitaos": 10, "pc": 13}
+            assert registry.server_tool_counts == {"vitaos": 10, "pc": 14}
             names = set(registry.specs)
             for required in (
                 "list_vault",
