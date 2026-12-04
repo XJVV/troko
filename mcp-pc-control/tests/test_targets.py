@@ -244,6 +244,29 @@ class TestAppsByName:
             env.call("calculator", policy, targets=TargetsPolicy(desktop_apps=False))
         env.popen.assert_not_called()
 
+    def test_executable_in_path_is_used_when_no_alias_or_desktop_matches(
+        self, tmp_path: Path, policy: PathPolicy
+    ) -> None:
+        env = Env(tmp_path, tools={"antigravity"})
+
+        result = env.call("Antigravity", policy)
+
+        assert result == {"ok": True, "status": "launched", "app": "Antigravity"}
+        assert env.argv == ["/usr/bin/antigravity"]
+
+    def test_shipped_pc_control_json_includes_kicad_and_antigravity_aliases(
+        self, tmp_path: Path, policy: PathPolicy
+    ) -> None:
+        from mcp_pc_control.config import PROJECT_ROOT, load_policy
+
+        shipped = load_policy(PROJECT_ROOT / "pc-control.json")
+        env = Env(tmp_path, tools={"kicad", "antigravity"})
+
+        assert env.call("kicad", policy, apps=shipped.apps)["app"] == "kicad"
+        assert env.argv == ["kicad"]
+        assert env.call("antigravity", policy, apps=shipped.apps)["app"] == "antigravity"
+        assert env.argv == ["antigravity"]
+
 
 def test_executable_bit_check_uses_the_real_file(
     env: Env, policy: PathPolicy, home: Path, touch: Callable[..., Path]

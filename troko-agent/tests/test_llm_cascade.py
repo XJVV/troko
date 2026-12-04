@@ -52,19 +52,15 @@ def _api_error(code: int, message: str = "rate limit") -> genai_errors.APIError:
 
 
 class TestCascadeConfig:
-    def test_default_cascade_starts_with_flash_pool_and_ends_with_gemma4(
+    def test_default_cascade_prioritizes_stable_fast_routes_and_ends_with_gemma4(
         self, cascade_settings: Settings
     ) -> None:
         resolved = [c.key for c in cascade_settings.resolve_llm_cascade()]
         assert resolved == [
-            "google:gemini-3.8-flash",
-            "google:gemini-3.6-flash",
-            "google:gemini-3-flash",
-            "google:gemini-4-hydrogen",
             "groq:openai/gpt-oss-120b",
-            "groq:qwen/qwen3.8-27b",
             "google:gemini-3.5-flash-lite",
             "google:gemini-3.1-flash-lite",
+            "groq:qwen/qwen3.8-27b",
             "google:gemma-4-31b-it",
         ]
 
@@ -72,7 +68,7 @@ class TestCascadeConfig:
         assert sample_settings.groq_api_key is None
         resolved = [c.key for c in sample_settings.resolve_llm_cascade()]
         assert all(not key.startswith("groq:") for key in resolved)
-        assert resolved[0] == "google:gemini-3.8-flash"
+        assert resolved[0] == "google:gemini-3.5-flash-lite"
         assert resolved[-1] == "google:gemma-4-31b-it"
 
     def test_explicit_gemini_model_override_is_promoted_first(
@@ -94,6 +90,7 @@ class TestCascadeRuntime:
     async def test_rotates_horizontally_on_daily_429_and_remembers_exhaustion(
         self, cascade_settings: Settings, mock_bridge: MagicMock
     ) -> None:
+        cascade_settings.llm_cascade = ["google:gemini-3.8-flash", "google:gemini-3.6-flash"]
         with patch("troko_agent.agent.genai.Client") as mock_client_cls:
             mock_client = MagicMock()
             mock_client_cls.return_value = mock_client
@@ -701,7 +698,7 @@ class TestToolResultBudget:
         limit = sample_settings.max_tool_result_chars
         assert tool_msg["content"].startswith("x" * limit)
         assert len(tool_msg["content"]) < limit + 200
-        assert "recortado: 14000 caracteres omitidos" in tool_msg["content"]
+        assert f"recortado: {20_000 - limit} caracteres omitidos" in tool_msg["content"]
 
     def test_short_results_are_untouched_and_zero_disables_the_cap(
         self, sample_settings: Settings, mock_bridge: MagicMock
@@ -712,8 +709,8 @@ class TestToolResultBudget:
         sample_settings.max_tool_result_chars = 0
         assert agent._clip_tool_result("y" * 50_000) == "y" * 50_000
 
-    def test_default_budget_is_about_1500_tokens(self, sample_settings: Settings) -> None:
-        assert sample_settings.max_tool_result_chars == 6000
+    def test_default_budget_fits_groq_tpm_ceiling(self, sample_settings: Settings) -> None:
+        assert sample_settings.max_tool_result_chars == 3500
 
 
 class TestHistoryIntegrity:

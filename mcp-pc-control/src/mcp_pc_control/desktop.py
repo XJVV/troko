@@ -7,6 +7,7 @@ import re
 import shutil
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from pathlib import Path
 
 from mcp_pc_control.textutil import normalize_text
@@ -111,9 +112,28 @@ def load_entries(
     return list(seen.values())
 
 
+def _fuzzy_score(query: str, names: tuple[str, ...]) -> int:
+    """Return a 1..35 similarity score for slight phonetic/spelling variations, or 0."""
+    compact_q = query.replace(" ", "")
+    if len(compact_q) < 3:
+        return 0
+    best_ratio = 0.0
+    for raw in names:
+        name = normalize_text(raw)
+        candidates = [name, name.replace(" ", ""), *(w for w in name.split() if len(w) >= 3)]
+        for cand in candidates:
+            ratio = SequenceMatcher(None, compact_q, cand.replace(" ", "")).ratio()
+            if ratio > best_ratio:
+                best_ratio = ratio
+    if best_ratio < 0.72:
+        return 0
+    return max(1, min(35, round(best_ratio * 35)))
+
+
 def _score(entry: DesktopEntry, query: str, tokens: list[str]) -> int:
     best = 0
-    for raw in (entry.name, *entry.names):
+    all_names = (entry.name, *entry.names)
+    for raw in all_names:
         name = normalize_text(raw)
         if name == query:
             best = max(best, 100)
@@ -125,6 +145,8 @@ def _score(entry: DesktopEntry, query: str, tokens: list[str]) -> int:
         pool = " ".join(normalize_text(k) for k in entry.keywords)
         if pool and all(token in pool for token in tokens):
             best = 40
+    if best == 0:
+        best = _fuzzy_score(query, all_names)
     return best
 
 

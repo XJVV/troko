@@ -70,7 +70,7 @@ class TestLifecycle:
         finally:
             await ag.shutdown()
         request = mock_client.models.generate_content.call_args.kwargs
-        assert request["model"] == "gemini-3.8-flash"  # head of the default cascade
+        assert request["model"] == "gemini-3.5-flash-lite"  # head of the default Google cascade
         assert request["config"].thinking_config.thinking_budget == 0
         assert request["config"].tools == mapped_tools
         assert "Troko" in request["config"].system_instruction

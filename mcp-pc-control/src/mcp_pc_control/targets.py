@@ -134,26 +134,40 @@ def open_target(
     if wanted in {normalize_text(key) for key in apps}:
         return open_alias(apps, text, confirmed, popen=popen, run=run, which=which)
 
-    # 4) any installed app, by the name in its .desktop file
+    # 4) any installed app, by the name in its .desktop file, or an executable in PATH
     if targets.desktop_apps:
         dirs = desktop_dirs if desktop_dirs is not None else default_dirs(policy.home)
         ranked = rank_apps(text, dirs, which)
-        if not ranked:
-            return {
-                "ok": False,
-                "status": "not_found",
-                "error": f"No encuentro ninguna app llamada '{text}'.",
-            }
-        top = ranked[0][1]
-        tied = [entry for entry, score in ranked if score == top]
-        if len(tied) > 1:
-            return {
-                "ok": True,
-                "status": "ambiguous",
-                "options": [entry.name for entry in tied[:5]],
-                "message": "Hay varias apps con ese nombre; pregunta al usuario cuál quiere.",
-            }
-        return _launch_desktop(tied[0], popen, which)
+        if ranked:
+            top = ranked[0][1]
+            tied = [entry for entry, score in ranked if score == top]
+            if len(tied) > 1:
+                return {
+                    "ok": True,
+                    "status": "ambiguous",
+                    "options": [entry.name for entry in tied[:5]],
+                    "message": "Hay varias apps con ese nombre; pregunta al usuario cuál quiere.",
+                }
+            return _launch_desktop(tied[0], popen, which)
+
+        if _DESKTOP_ID.match(text):
+            exe = which(text) or which(text.lower())
+            if exe is not None:
+                code = _spawn([exe], popen, wait=_LAUNCH_WAIT_SECONDS)
+                if code not in (None, 0):
+                    return {
+                        "ok": False,
+                        "status": "failed",
+                        "app": text,
+                        "error": f"No pude abrir {text}.",
+                    }
+                return {"ok": True, "status": "launched", "app": text}
+
+        return {
+            "ok": False,
+            "status": "not_found",
+            "error": f"No encuentro ninguna app llamada '{text}'.",
+        }
 
     available = ", ".join(sorted(apps)) or "ninguna"
     raise PolicyError(f"No tengo configurada la app '{text}'. Apps disponibles: {available}.")

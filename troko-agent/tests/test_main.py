@@ -140,8 +140,8 @@ class TestConfigErrorExit:
 
 class TestCascadeSummary:
     def test_lists_google_models_only_without_a_groq_key(self, sample_settings) -> None:
-        assert _cascade_summary(sample_settings) == "7 en Google AI Studio"
+        assert _cascade_summary(sample_settings) == "3 en Google AI Studio"
 
     def test_adds_groq_models_when_a_key_is_configured(self, sample_settings) -> None:
         sample_settings.groq_api_key = "gsk_x"
-        assert _cascade_summary(sample_settings) == "7 en Google AI Studio + 2 en Groq"
+        assert _cascade_summary(sample_settings) == "3 en Google AI Studio + 2 en Groq"

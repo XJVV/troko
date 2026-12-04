@@ -15,22 +15,17 @@ class ConfigError(ValueError):
     """Invalid or unreadable Troko configuration (message is shown to the user)."""
 
 
-# Ordered from highest reasoning capability & token efficiency down to emergency
-# high-quota fallback so Troko preserves quality as long as possible at $0 cost.
+# Ordered for low latency and high reliability at $0 cost, avoiding saturated
+# preview models that stall turns with 503/504 timeouts.
 DEFAULT_LLM_CASCADE: tuple[str, ...] = (
-    # 1. Google AI Studio — Full Flash pool (4 x 20 = 80 RPD, 250K TPM each)
-    "google:gemini-3.8-flash",
-    "google:gemini-3.6-flash",
-    "google:gemini-3-flash",
-    "google:gemini-4-hydrogen",
-    # 2. Groq — gpt-oss-120b (1,000 RPD, automatic Prompt Caching saves 8K TPM / 200K TPD)
+    # 1. Groq — gpt-oss-120b (1,000 RPD, automatic Prompt Caching saves 8K TPM / 200K TPD)
     "groq:openai/gpt-oss-120b",
-    # 3. Groq — qwen3.8-27b (1,000 RPD, non-reasoning mode, no prompt caching)
-    "groq:qwen/qwen3.8-27b",
-    # 4. Google AI Studio — Flash-Lite pool (2 x 500 = 1,000 RPD, 250K TPM each)
+    # 2. Google AI Studio — Flash-Lite pool (2 x 500 = 1,000 RPD, 250K TPM each)
     "google:gemini-3.5-flash-lite",
     "google:gemini-3.1-flash-lite",
-    # 5. Google AI Studio — Gemma 4 31B (14,400 RPD emergency parachute)
+    # 3. Groq — qwen3.8-27b (1,000 RPD, non-reasoning mode)
+    "groq:qwen/qwen3.8-27b",
+    # 4. Google AI Studio — Gemma 4 31B (14,400 RPD emergency parachute)
     "google:gemma-4-31b-it",
 )
 
@@ -122,9 +117,9 @@ class Settings(BaseSettings):
 
     # --- LLM Cascade & Conversation Window ------------------------------
     llm_cascade: list[str] = Field(default_factory=lambda: list(DEFAULT_LLM_CASCADE))
-    max_history_messages: int = 16
-    # Longest tool result kept in the history (~1,500 tokens); 0 disables the cap.
-    max_tool_result_chars: int = 6000
+    max_history_messages: int = 8
+    # Longest tool result kept in the history (~900 tokens); 0 disables the cap.
+    max_tool_result_chars: int = 3500
 
     # --- Audio ----------------------------------------------------------
     sample_rate: int = 16_000
@@ -134,13 +129,15 @@ class Settings(BaseSettings):
     max_record_seconds: int = 15
 
     # --- Whisper --------------------------------------------------------
-    whisper_model: str = "base"
+    whisper_model: str = "small"
     whisper_device: str = "cpu"
     whisper_compute_type: str = "int8"
     # Domain vocabulary that biases Whisper toward proper nouns ("Troko", not "Elatro").
     whisper_initial_prompt: str = (
-        "Troko, VitaOS, Obsidian, Inbox, proyectos, estudio, sesión de estudio, "
-        "tareas, archivos, carpetas, aplicaciones, Descargas, Documentos, Fedora, Julio."
+        "Troko, VitaOS, Obsidian, Inbox, KiCad, Antigravity, Ghostty, Helium, "
+        "Neovim, Spotify, System of a Down, Toxicity, Chop Suey, proyectos, "
+        "estudio, sesión de estudio, tareas, archivos, carpetas, aplicaciones, "
+        "Descargas, Documentos, Fedora, Julio."
     )
 
     # --- Piper TTS ------------------------------------------------------
@@ -164,6 +161,10 @@ class Settings(BaseSettings):
         "Eres Troko, asistente personal de voz de Julio en Fedora Linux. "
         "Responde de forma natural, directa y muy breve en español "
         "(1 a 3 oraciones). NUNCA uses asteriscos, listas ni formato Markdown. "
+        "El audio viene de un micrófono en Spanglish: interpreta errores "
+        "fonéticos comunes sin pedir aclaración si la intención es clara "
+        "(por ejemplo: kitkat o cicad -> kicad; antigra vita -> antigravity; "
+        "chapsui -> Chop Suey; totsisiri -> Toxicity). "
         "Cuando el sistema ejecute save_study_record y te devuelva un borrador, "
         "lee en voz alta un resumen del borrador y pregunta al usuario si lo "
         "confirma o lo descarta. No confirmes ni descartes por tu cuenta. "
@@ -174,6 +175,8 @@ class Settings(BaseSettings):
         "Tras propose_organize llama enseguida a apply_organize; si el usuario no quiere, "
         "usa discard_organize. Para abrir apps, carpetas o enlaces usa open_target; "
         "para la música media_control; para volumen y brillo system_control. "
+        "Al abrir spotify:search:..., solo se muestran los resultados en Spotify "
+        "sin iniciar reproducción automática: dilo claro y no afirmes que ya suena. "
         "Si una herramienta de VitaOS falla porque Obsidian está cerrado, abre obsidian "
         "con open_target y reintenta. Para borrar usa trash_file (papelera, nunca "
         "definitivo). No inventes rutas: si no sabes dónde está algo, usa find_files."

@@ -20,7 +20,9 @@
   },
   "apps": {
     "anki": { "command": ["anki"], "confirm": false },
+    "antigravity": { "command": ["antigravity"], "confirm": false, "process": "" },
     "editor": { "command": ["ghostty", "-e", "nvim"], "confirm": false, "process": "" },
+    "kicad": { "command": ["kicad"], "confirm": false, "process": "" },
     "terminal": { "command": ["ghostty"], "confirm": false, "process": "" },
     "navegador": { "command": ["helium"], "confirm": false, "process": "" },
     "archivos": { "command": ["nautilus"], "confirm": false, "process": "" }

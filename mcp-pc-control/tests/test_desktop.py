@@ -118,6 +118,15 @@ class TestLoadAndRank:
 
         assert len({score for _, score in ranked}) == 1
 
+    def test_fuzzy_matching_tolerates_phonetic_and_spacing_variants(self, apps_dir: Path) -> None:
+        _desktop(apps_dir / "org.kicad.kicad.desktop", "Name=KiCad\n")
+        _desktop(apps_dir / "antigravity.desktop", "Name=Antigravity\n")
+
+        assert rank_apps("cicad", [apps_dir], NO_TRYEXEC)[0][0].name == "KiCad"
+        assert rank_apps("kikad", [apps_dir], NO_TRYEXEC)[0][0].name == "KiCad"
+        assert rank_apps("antigraviti", [apps_dir], NO_TRYEXEC)[0][0].name == "Antigravity"
+        assert rank_apps("anti gravity", [apps_dir], NO_TRYEXEC)[0][0].name == "Antigravity"
+
 
 def test_default_dirs_put_the_user_first_and_honor_the_xdg_variables(tmp_path: Path) -> None:
     env = {"XDG_DATA_HOME": str(tmp_path / "data"), "XDG_DATA_DIRS": "/opt/a:/opt/b"}

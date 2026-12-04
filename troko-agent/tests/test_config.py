@@ -23,7 +23,7 @@ class TestSettingsDefaults:
         assert sample_settings.silence_threshold == 0.018
 
     def test_default_whisper_model(self, sample_settings: Settings) -> None:
-        assert sample_settings.whisper_model == "base"
+        assert sample_settings.whisper_model == "small"
 
     def test_default_gemini_model(self, sample_settings: Settings) -> None:
         assert sample_settings.gemini_model == "gemini-3.5-flash"
@@ -39,7 +39,22 @@ class TestSettingsDefaults:
         assert sample_settings.gemini_attempts == 3
 
     def test_whisper_initial_prompt_has_domain_terms(self, sample_settings: Settings) -> None:
-        for term in ("Troko", "VitaOS", "Obsidian", "Inbox", "Julio"):
+        for term in (
+            "Troko",
+            "VitaOS",
+            "Obsidian",
+            "Inbox",
+            "KiCad",
+            "Antigravity",
+            "Ghostty",
+            "Helium",
+            "Neovim",
+            "Spotify",
+            "System of a Down",
+            "Toxicity",
+            "Chop Suey",
+            "Julio",
+        ):
             assert term in sample_settings.whisper_initial_prompt
 
     def test_exit_keywords_contains_adios(self, sample_settings: Settings) -> None:
@@ -50,6 +65,13 @@ class TestSettingsDefaults:
 
     def test_system_prompt_forbids_auto_confirm(self, sample_settings: Settings) -> None:
         assert "No confirmes ni descartes" in sample_settings.system_prompt
+
+    def test_system_prompt_includes_spanglish_and_spotify_hints(
+        self, sample_settings: Settings
+    ) -> None:
+        assert "kitkat" in sample_settings.system_prompt
+        assert "antigravity" in sample_settings.system_prompt
+        assert "spotify:search:" in sample_settings.system_prompt
 
 
 class TestSettingsValidation:
@@ -176,7 +198,7 @@ class TestMcpServers:
 class TestLlmCascadeSettings:
     def test_groq_is_off_unless_a_key_is_configured(self, sample_settings: Settings) -> None:
         assert Settings(_env_file=None, gemini_api_key="k").groq_api_key is None
-        assert sample_settings.max_history_messages == 16
+        assert sample_settings.max_history_messages == 8
         assert sample_settings.groq_timeout == 20.0
 
     def test_cascade_can_be_overridden_from_the_environment_as_json(
