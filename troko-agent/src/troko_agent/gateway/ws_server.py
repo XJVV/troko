@@ -259,7 +259,6 @@ class GatewayServer:
 
     async def _handle_connection(self, conn: ServerConnection) -> None:
         client = ConnectedClient(conn=conn)
-        self._clients[conn] = client
         try:
             async for message in conn:
                 if isinstance(message, bytes):
@@ -317,6 +316,7 @@ class GatewayServer:
             client.device_id = msg.device_id
             client.capabilities = list(msg.capabilities)
             client.registered = True
+            self._clients[client.conn] = client
             await self._send_snapshot(client)
             return
 
