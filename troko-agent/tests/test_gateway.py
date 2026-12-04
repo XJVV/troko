@@ -135,7 +135,6 @@ async def _recv_until(ws, predicate, *, timeout: float = 3.0) -> list:
 
 
 class TestGatewayServerLoopback:
-
     @pytest.mark.asyncio
     async def test_gateway_rejects_connections_without_authentication(
         self, ws_agent: TrokoAgent, sample_settings
@@ -243,7 +242,7 @@ class TestGatewayServerLoopback:
                         {
                             "type": "hello",
                             "role": "hardware",
-                            "token": HARDWARE_TEST_TOKEN,
+                    "token": HARDWARE_TEST_TOKEN,
                             "device_id": "troko-desk-s3-01",
                             "capabilities": ["audio_in_16k", "audio_out_16k", "oled_128x64"],
                         }
