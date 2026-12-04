@@ -300,18 +300,18 @@ class TrokoAgent:
 
     async def _execute_confirmed_batch(self, held: PendingAction) -> str:
         t0 = self._clock()
-        await self._state_machine.transition(AgentState.EXECUTING_TOOLS)
-        self._history.add_user("Confirmado por el usuario.")
-        self._history.add_assistant_tool_calls(
-            [
-                ToolCallPart(id=call.id, name=call.name, arguments=dict(call.args))
-                for call in held.calls
-            ],
-            provider_model=None,
-        )
-
         results: list[tuple[PendingToolCall, str]] = []
         try:
+            await self._state_machine.transition(AgentState.EXECUTING_TOOLS)
+            self._history.add_user("Confirmado por el usuario.")
+            self._history.add_assistant_tool_calls(
+                [
+                    ToolCallPart(id=call.id, name=call.name, arguments=dict(call.args))
+                    for call in held.calls
+                ],
+                provider_model=None,
+            )
+
             for call in held.calls:
                 logger.warning("▶ Ejecutando acción confirmada: %s", self._describe(call))
                 try:
