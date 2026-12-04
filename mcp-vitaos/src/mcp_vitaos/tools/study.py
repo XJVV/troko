@@ -129,6 +129,8 @@ def _validate_staging_path(raw_path: str, settings: Settings) -> Path:
         raise ValueError("Invalid staging_path: symlinks are not allowed.")
     if not stat.S_ISREG(st.st_mode):
         raise ValueError("Invalid staging_path: target must be a regular file.")
+    if resolved.suffix.lower() != ".md":
+        raise ValueError("Invalid staging_path: only Markdown (.md) study records are allowed.")
 
     return resolved
 
@@ -299,9 +301,20 @@ async def confirm_study_record(
     content = staged_path.read_text(encoding="utf-8")
     frontmatter, _ = parse_frontmatter(content)
 
-    study = frontmatter.get("study", "Ingeniería en Sistemas Computacionales")
-    period = frontmatter.get("period", "C1")
-    subject = frontmatter.get("subject", "General")
+    if not isinstance(frontmatter, dict):
+        raise ValueError("Invalid study record: frontmatter must be a mapping.")
+    if frontmatter.get("type") != "study-record":
+        raise ValueError("Invalid study record: frontmatter type must be 'study-record'.")
+
+    required_fields = ("study", "period", "subject")
+    missing_fields = [field for field in required_fields if field not in frontmatter]
+    if missing_fields:
+        missing = ", ".join(missing_fields)
+        raise ValueError(f"Invalid study record: missing required frontmatter field(s): {missing}.")
+
+    study = frontmatter["study"]
+    period = frontmatter["period"]
+    subject = frontmatter["subject"]
     filename = staged_path.name
 
     target_vault_path = _build_validated_vault_target(
