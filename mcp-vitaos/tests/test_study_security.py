@@ -292,11 +292,11 @@ class TestStudyRecordFrontmatterValidation:
     @pytest.mark.parametrize(
         "frontmatter",
         [
-            "type: note\\nstudy: Systems\\nperiod: C1\\nsubject: Algebra",
-            "study: Systems\\nperiod: C1\\nsubject: Algebra",
-            "type: study-record\\nperiod: C1\\nsubject: Algebra",
-            "type: study-record\\nstudy: Systems\\nsubject: Algebra",
-            "type: study-record\\nstudy: Systems\\nperiod: C1",
+            "type: note\nstudy: Systems\nperiod: C1\nsubject: Algebra",
+            "study: Systems\nperiod: C1\nsubject: Algebra",
+            "type: study-record\nperiod: C1\nsubject: Algebra",
+            "type: study-record\nstudy: Systems\nsubject: Algebra",
+            "type: study-record\nstudy: Systems\nperiod: C1",
         ],
     )
     async def test_confirm_rejects_wrong_type_or_missing_required_fields(
@@ -308,7 +308,7 @@ class TestStudyRecordFrontmatterValidation:
         client, respx_mock = mock_client
         records = _records_dir(sample_settings)
         staged = records / "invalid-record.md"
-        staged.write_text(f"---\\n{frontmatter}\\n---\\n# Not a valid study record\\n", encoding="utf-8")
+        staged.write_text(f"---\n{frontmatter}\n---\n# Not a valid study record\n", encoding="utf-8")
         put_route = respx_mock.put(url__regex=r".*").mock(return_value=httpx.Response(204))
 
         with pytest.raises(ValueError, match="Invalid study record"):
@@ -331,7 +331,7 @@ class TestStudyRecordFrontmatterValidation:
         records = _records_dir(sample_settings)
         staged = records / "record.txt"
         staged.write_text(
-            "---\\ntype: study-record\\nstudy: Systems\\nperiod: C1\\nsubject: Algebra\\n---\\n",
+            "---\ntype: study-record\nstudy: Systems\nperiod: C1\nsubject: Algebra\n---\n",
             encoding="utf-8",
         )
         put_route = respx_mock.put(url__regex=r".*").mock(return_value=httpx.Response(204))
