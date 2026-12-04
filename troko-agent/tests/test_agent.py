@@ -9,6 +9,7 @@ from google.genai import errors as genai_errors
 from google.genai import types
 from troko_agent.agent import TrokoAgent
 from troko_agent.core.events import AgentState, AssistantTextEvent, EventBus
+from troko_agent.core.state_machine import PendingToolCall
 
 from tests.conftest import make_gemini_response
 
@@ -216,6 +217,30 @@ class TestSilenceGuard:
 
 
 class TestConfirmationFlow:
+    @pytest.mark.asyncio
+    async def test_confirmed_batch_recovers_state_and_continues_after_tool_exception(
+        self, agent, mock_bridge
+    ) -> None:
+        first = PendingToolCall(id="call-1", name="get_tasks_today", args={})
+        second = PendingToolCall(
+            id="call-2", name="get_project_status", args={"project_name": "Troko"}
+        )
+        pending = agent.state_machine.add_pending_call(first)
+        agent.state_machine.add_pending_call(second)
+        await agent.state_machine.finalize_pending_prompt("¿Ejecuto ambas consultas?")
+        mock_bridge.call_tool.side_effect = [
+            RuntimeError("secreto-interno: conexión rota"),
+            '{"ok": true}',
+        ]
+
+        result = await agent.resolve_confirmation(pending.action_id, "approve", "gui")
+
+        assert "error" in result.lower()
+        assert "RuntimeError" in result
+        assert "secreto-interno" not in result
+        assert mock_bridge.call_tool.await_count == 2
+        assert agent.state == AgentState.IDLE
+
     @pytest.mark.asyncio
     async def test_save_then_confirm(self, agent, mock_bridge) -> None:
         """Turn 1: save_study_record -> draft. Turn 2: confirm deterministically."""
