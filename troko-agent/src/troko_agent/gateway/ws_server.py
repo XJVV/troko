@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -109,6 +110,10 @@ class GatewayServer:
         """Start the WebSocket server and subscribe to EventBus broadcasts."""
         if self._server is not None:
             return
+        if not (self._settings.ws_gui_token or self._settings.ws_hardware_token):
+            raise RuntimeError(
+                "WebSocket authentication is required: configure WS_GUI_TOKEN and/or WS_HARDWARE_TOKEN."
+            )
         self._unsubscribe = self._bus.subscribe_all(self._on_event)
         self._server = await serve(
             self._handle_connection,
@@ -278,7 +283,26 @@ class GatewayServer:
         try:
             msg = parse_client_message(raw)
         except ProtocolError as exc:
+            if not client.registered:
+                await client.conn.close(code=4400, reason="Invalid authentication handshake")
+                return
             logger.warning("Ignoring invalid WS JSON from %s: %s", client.device_id, exc)
+            return
+
+        if not client.registered:
+            if not isinstance(msg, HelloMessage):
+                await client.conn.close(code=4401, reason="Authentication required")
+                return
+            expected_token = (
+                self._settings.ws_hardware_token
+                if msg.role == "hardware"
+                else self._settings.ws_gui_token
+            )
+            if expected_token is None or not hmac.compare_digest(msg.token, expected_token):
+                await client.conn.close(code=4403, reason="Invalid credentials")
+                return
+        elif isinstance(msg, HelloMessage):
+            await client.conn.close(code=4400, reason="Client is already authenticated")
             return
 
         if isinstance(msg, HelloMessage):
@@ -327,6 +351,9 @@ class GatewayServer:
         await self._agent.state_machine.transition(AgentState.LISTENING)
 
     async def _handle_binary(self, client: ConnectedClient, data: bytes) -> None:
+        if not client.registered:
+            await client.conn.close(code=4401, reason="Authentication required")
+            return
         try:
             frame = unpack_audio_frame(data)
         except ProtocolError as exc:
