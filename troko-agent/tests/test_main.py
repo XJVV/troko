@@ -1,4 +1,4 @@
-"""Unit tests for troko_agent.main — CLI flags and --text loop."""
+"""Unit tests for troko_agent.cli.app & main — CLI flags, --text loop, summaries."""
 
 from __future__ import annotations
 
@@ -7,13 +7,13 @@ import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-
+from troko_agent.cli.app import _tools_summary
 from troko_agent.config import ConfigError
 from troko_agent.main import _cascade_summary, _startup_greeting, main, run
 
 
 class TestCLIFlags:
-    def test_help_flag_documents_text_mode(self) -> None:
+    def test_help_flag_documents_modes(self) -> None:
         proc = subprocess.run(
             [sys.executable, "-m", "troko_agent.main", "--help"],
             capture_output=True,
@@ -21,6 +21,8 @@ class TestCLIFlags:
             check=True,
         )
         assert "--text" in proc.stdout
+        assert "--serve" in proc.stdout
+        assert "--no-ws" in proc.stdout
 
 
 class TestTextModeLoop:
@@ -37,13 +39,13 @@ class TestTextModeLoop:
         inputs = iter(["", "¿Qué tengo hoy?", "adiós"])
 
         with (
-            patch("troko_agent.main.Settings", return_value=sample_settings),
-            patch("troko_agent.main.MCPBridge"),
-            patch("troko_agent.main.TrokoAgent", return_value=mock_agent),
-            patch("troko_agent.main._text_input", side_effect=lambda: next(inputs)),
-            patch("troko_agent.main._text_output", side_effect=outputs.append),
+            patch("troko_agent.cli.app.Settings", return_value=sample_settings),
+            patch("troko_agent.cli.app.ToolRegistry"),
+            patch("troko_agent.cli.app.TrokoAgent", return_value=mock_agent),
+            patch("troko_agent.cli.app._text_input", side_effect=lambda: next(inputs)),
+            patch("troko_agent.cli.app._text_output", side_effect=outputs.append),
         ):
-            await run(text_mode=True)
+            await run(text_mode=True, enable_ws=False)
 
         mock_agent.initialize.assert_awaited_once()
         mock_agent.process_turn.assert_awaited_once_with("¿Qué tengo hoy?")
@@ -61,13 +63,13 @@ class TestTextModeLoop:
         mock_agent.shutdown = AsyncMock()
 
         with (
-            patch("troko_agent.main.Settings", return_value=sample_settings),
-            patch("troko_agent.main.MCPBridge"),
-            patch("troko_agent.main.TrokoAgent", return_value=mock_agent),
-            patch("troko_agent.main._text_input", return_value=None),
-            patch("troko_agent.main._text_output"),
+            patch("troko_agent.cli.app.Settings", return_value=sample_settings),
+            patch("troko_agent.cli.app.ToolRegistry"),
+            patch("troko_agent.cli.app.TrokoAgent", return_value=mock_agent),
+            patch("troko_agent.cli.app._text_input", return_value=None),
+            patch("troko_agent.cli.app._text_output"),
         ):
-            await run(text_mode=True)
+            await run(text_mode=True, enable_ws=False)
 
         mock_agent.initialize.assert_awaited_once()
         mock_agent.shutdown.assert_awaited_once()
@@ -79,12 +81,12 @@ class TestTextModeLoop:
         mock_agent.shutdown = AsyncMock()
 
         with (
-            patch("troko_agent.main.Settings", return_value=sample_settings),
-            patch("troko_agent.main.MCPBridge"),
-            patch("troko_agent.main.TrokoAgent", return_value=mock_agent),
+            patch("troko_agent.cli.app.Settings", return_value=sample_settings),
+            patch("troko_agent.cli.app.ToolRegistry"),
+            patch("troko_agent.cli.app.TrokoAgent", return_value=mock_agent),
             pytest.raises(RuntimeError, match="boom"),
         ):
-            await run(text_mode=True)
+            await run(text_mode=True, enable_ws=False)
 
         mock_agent.shutdown.assert_awaited_once()
 
@@ -101,23 +103,26 @@ class TestStartupGreeting:
     def test_names_several_failed_modules_without_error_details(self) -> None:
         text = _startup_greeting({"pc": "FileNotFoundError: /x", "memory": "x", "tg": "y"})
         assert "los módulos pc, memory y tg" in text
-        assert "FileNotFoundError" not in text  # details go to the console, not to the voice
+        assert "FileNotFoundError" not in text
 
     @pytest.mark.asyncio
     async def test_failed_module_is_announced_and_loop_still_runs(self, sample_settings) -> None:
         mock_agent = AsyncMock()
         mock_agent.process_turn = AsyncMock(return_value="Listo.")
-        bridge = MagicMock(failed_servers={"pc": "FileNotFoundError: /x"})
+        bridge = MagicMock(
+            failed_servers={"pc": "FileNotFoundError: /x"},
+            server_tool_counts={"vitaos": 10},
+        )
         outputs: list[str] = []
 
         with (
-            patch("troko_agent.main.Settings", return_value=sample_settings),
-            patch("troko_agent.main.MCPBridge", return_value=bridge),
-            patch("troko_agent.main.TrokoAgent", return_value=mock_agent),
-            patch("troko_agent.main._text_input", return_value=None),
-            patch("troko_agent.main._text_output", side_effect=outputs.append),
+            patch("troko_agent.cli.app.Settings", return_value=sample_settings),
+            patch("troko_agent.cli.app.ToolRegistry", return_value=bridge),
+            patch("troko_agent.cli.app.TrokoAgent", return_value=mock_agent),
+            patch("troko_agent.cli.app._text_input", return_value=None),
+            patch("troko_agent.cli.app._text_output", side_effect=outputs.append),
         ):
-            await run(text_mode=True)
+            await run(text_mode=True, enable_ws=False)
 
         assert outputs == ["Listo Julio, pero no pude iniciar el módulo pc. ¿Qué necesitas?"]
         mock_agent.shutdown.assert_awaited_once()
@@ -129,7 +134,9 @@ class TestConfigErrorExit:
     ) -> None:
         monkeypatch.setattr(sys, "argv", ["troko", "--text"])
         with (
-            patch("troko_agent.main.run", AsyncMock(side_effect=ConfigError("servers.json roto"))),
+            patch(
+                "troko_agent.cli.app.run", AsyncMock(side_effect=ConfigError("servers.json roto"))
+            ),
             pytest.raises(SystemExit) as exc_info,
         ):
             main()
@@ -138,10 +145,14 @@ class TestConfigErrorExit:
         assert "servers.json roto" in capsys.readouterr().err
 
 
-class TestCascadeSummary:
+class TestSummaries:
     def test_lists_google_models_only_without_a_groq_key(self, sample_settings) -> None:
         assert _cascade_summary(sample_settings) == "3 en Google AI Studio"
 
     def test_adds_groq_models_when_a_key_is_configured(self, sample_settings) -> None:
         sample_settings.groq_api_key = "gsk_x"
         assert _cascade_summary(sample_settings) == "3 en Google AI Studio + 2 en Groq"
+
+    def test_tools_summary_reports_exact_counts_per_server(self) -> None:
+        reg = MagicMock(server_tool_counts={"vitaos": 10, "pc": 13})
+        assert _tools_summary(reg) == "23 herramientas: vitaos=10, pc=13"

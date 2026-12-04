@@ -112,8 +112,17 @@ async def run(
             print(f"    ⚠ {name} no inició: {reason}")
 
         if gateway is not None:
-            await gateway.start()
-            print(f"    ✓ Gateway WebSocket escuchando en ws://{settings.ws_host}:{gateway.port}")
+            try:
+                await gateway.start()
+                print(
+                    f"    ✓ Gateway WebSocket escuchando en "
+                    f"ws://{settings.ws_host}:{gateway.port}"
+                )
+            except OSError as exc:
+                if serve_mode:
+                    raise
+                print(f"    ⚠ Gateway WebSocket no pudo iniciar: {exc}")
+                gateway = None
 
         if serve_mode:
             print("Modo servidor WebSocket activo. Ctrl+C para salir.")

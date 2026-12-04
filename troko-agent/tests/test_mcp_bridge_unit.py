@@ -1,4 +1,4 @@
-"""Unit tests for troko_agent.mcp_bridge — tool mapping, lifecycle & call_tool."""
+"""Unit tests for troko_agent.mcp.registry — tool discovery, compaction & EventBus."""
 
 from __future__ import annotations
 
@@ -13,20 +13,20 @@ import pytest
 from google.genai import types
 from mcp.types import Tool as McpTool
 from mcp.types import ToolAnnotations
-
-from troko_agent.config import MCPServerConfig, Settings
-from troko_agent.mcp_bridge import MCPBridge, _Connection
+from troko_agent.config import ConfigError, MCPServerConfig, Settings
+from troko_agent.core.events import EventBus, ToolEvent
+from troko_agent.mcp.registry import ToolRegistry, _Connection
 
 
 def _attach(
-    bridge: MCPBridge, session: AsyncMock, *tool_names: str, server: str = "vitaos"
+    registry: ToolRegistry, session: AsyncMock, *tool_names: str, server: str = "vitaos"
 ) -> _Connection:
-    """Register a fake live server on *bridge* (what connect() does for real)."""
+    """Register a fake live server on *registry* (what connect() does for real)."""
     cfg = MCPServerConfig(name=server, venv="/x/python", module="m", cwd="/x")
     conn = _Connection(cfg, AsyncExitStack(), session)
-    bridge._connections.append(conn)
+    registry._connections.append(conn)
     for name in tool_names:
-        bridge._routes[name] = (conn, name)
+        registry._routes[name] = (conn, name)
     return conn
 
 
@@ -35,8 +35,8 @@ def _attach(
 
 class TestConvertSchema:
     def test_converts_string_property(self, sample_settings) -> None:
-        bridge = MCPBridge(sample_settings)
-        schema = bridge._convert_schema(
+        registry = ToolRegistry(sample_settings)
+        schema = registry._convert_schema(
             {
                 "type": "object",
                 "properties": {
@@ -50,20 +50,20 @@ class TestConvertSchema:
         assert schema.properties["title"].type == types.Type.STRING
 
     def test_returns_none_for_empty_properties(self, sample_settings) -> None:
-        bridge = MCPBridge(sample_settings)
-        assert bridge._convert_schema({"type": "object", "properties": {}}) is None
+        registry = ToolRegistry(sample_settings)
+        assert registry._convert_schema({"type": "object", "properties": {}}) is None
 
     def test_returns_none_for_empty_dict(self, sample_settings) -> None:
-        bridge = MCPBridge(sample_settings)
-        assert bridge._convert_schema({}) is None
+        registry = ToolRegistry(sample_settings)
+        assert registry._convert_schema({}) is None
 
     def test_returns_none_for_none_input(self, sample_settings) -> None:
-        bridge = MCPBridge(sample_settings)
-        assert bridge._convert_schema(None) is None
+        registry = ToolRegistry(sample_settings)
+        assert registry._convert_schema(None) is None
 
     def test_preserves_required_list(self, sample_settings) -> None:
-        bridge = MCPBridge(sample_settings)
-        schema = bridge._convert_schema(
+        registry = ToolRegistry(sample_settings)
+        schema = registry._convert_schema(
             {
                 "type": "object",
                 "properties": {
@@ -77,8 +77,8 @@ class TestConvertSchema:
         assert schema.required == ["a"]
 
     def test_handles_multiple_types(self, sample_settings) -> None:
-        bridge = MCPBridge(sample_settings)
-        schema = bridge._convert_schema(
+        registry = ToolRegistry(sample_settings)
+        schema = registry._convert_schema(
             {
                 "type": "object",
                 "properties": {
@@ -96,10 +96,10 @@ class TestConvertSchema:
         assert schema.properties["score"].type == types.Type.NUMBER
         assert schema.properties["active"].type == types.Type.BOOLEAN
 
-    def test_handles_anyof_nullable_property(self, sample_settings) -> None:
-        """FastMCP emits ``anyOf`` for ``str | None`` / ``int | None``."""
-        bridge = MCPBridge(sample_settings)
-        schema = bridge._convert_schema(
+    def test_handles_anyof_and_list_nullable_properties(self, sample_settings) -> None:
+        """FastMCP emits ``anyOf`` or list types for ``str | None`` / ``int | None``."""
+        registry = ToolRegistry(sample_settings)
+        schema = registry._convert_schema(
             {
                 "type": "object",
                 "properties": {
@@ -108,7 +108,7 @@ class TestConvertSchema:
                         "default": None,
                     },
                     "limit": {
-                        "anyOf": [{"type": "integer"}, {"type": "null"}],
+                        "type": ["integer", "null"],
                         "default": None,
                     },
                 },
@@ -120,39 +120,50 @@ class TestConvertSchema:
         assert schema.properties["limit"].type == types.Type.INTEGER
         assert schema.properties["limit"].nullable is True
 
-    def test_handles_array_with_items(self, sample_settings) -> None:
-        bridge = MCPBridge(sample_settings)
-        schema = bridge._convert_schema(
+    def test_handles_array_with_and_without_items(self, sample_settings) -> None:
+        registry = ToolRegistry(sample_settings)
+        schema = registry._convert_schema(
             {
                 "type": "object",
                 "properties": {
                     "tags": {"type": "array", "items": {"type": "string"}},
+                    "bare": {"type": "array"},
                 },
             }
         )
         assert schema is not None
         assert schema.properties["tags"].type == types.Type.ARRAY
-        assert schema.properties["tags"].items is not None
         assert schema.properties["tags"].items.type == types.Type.STRING
+        assert schema.properties["bare"].type == types.Type.ARRAY
+        assert schema.properties["bare"].items.type == types.Type.STRING
 
 
-# ── _map_tools ─────────────────────────────────────────────────────────
+# ── tool registration & compaction ─────────────────────────────────────
 
 
-class TestMapTools:
-    def test_maps_all_8_tools(self, sample_settings, fake_mcp_tools) -> None:
-        bridge = MCPBridge(sample_settings)
-        tools = bridge._map_tools(fake_mcp_tools)
+class TestMapAndCompactTools:
+    @staticmethod
+    def _register_fake(sample_settings, fake_mcp_tools) -> ToolRegistry:
+        registry = ToolRegistry(sample_settings)
+        cfg = MCPServerConfig(name="vitaos", venv="/x/python", module="m", cwd="/x")
+        registry._register(_Connection(cfg, AsyncExitStack(), AsyncMock(), fake_mcp_tools))
+        return registry
 
-        assert len(tools) == 1
-        decls = tools[0].function_declarations
-        assert len(decls) == 8
+    def test_maps_all_tools_for_google_and_openai(self, sample_settings, fake_mcp_tools) -> None:
+        registry = self._register_fake(sample_settings, fake_mcp_tools)
+        google_tools = registry.to_google_tools()
+        openai_tools = registry.to_openai_tools(compact=True)
 
-    def test_preserves_tool_names(self, sample_settings, fake_mcp_tools) -> None:
-        bridge = MCPBridge(sample_settings)
-        tools = bridge._map_tools(fake_mcp_tools)
-        names = {d.name for d in tools[0].function_declarations}
-        expected = {
+        assert len(google_tools) == 1
+        assert len(google_tools[0].function_declarations) == len(fake_mcp_tools)
+        assert len(openai_tools) == len(fake_mcp_tools)
+
+    def test_preserves_tool_names_and_compact_openai_schemas(
+        self, sample_settings, fake_mcp_tools
+    ) -> None:
+        registry = self._register_fake(sample_settings, fake_mcp_tools)
+        google_decls = {d.name: d for d in registry.to_google_tools()[0].function_declarations}
+        assert set(google_decls) == {
             "capture_inbox",
             "get_tasks_today",
             "get_project_status",
@@ -162,29 +173,18 @@ class TestMapTools:
             "confirm_study_record",
             "discard_study_record",
         }
-        assert names == expected
-
-    def test_preserves_descriptions(self, sample_settings, fake_mcp_tools) -> None:
-        bridge = MCPBridge(sample_settings)
-        tools = bridge._map_tools(fake_mcp_tools)
-        descs = {d.name: d.description for d in tools[0].function_declarations}
-        assert "01 Inbox" in descs["capture_inbox"]
-
-    def test_parameterless_tool_has_no_schema(self, sample_settings, fake_mcp_tools) -> None:
-        bridge = MCPBridge(sample_settings)
-        tools = bridge._map_tools(fake_mcp_tools)
-        decl_map = {d.name: d for d in tools[0].function_declarations}
-        assert decl_map["get_tasks_today"].parameters is None
-
-    def test_save_study_record_session_id_is_nullable_string(
-        self, sample_settings, fake_mcp_tools
-    ) -> None:
-        bridge = MCPBridge(sample_settings)
-        tools = bridge._map_tools(fake_mcp_tools)
-        decl_map = {d.name: d for d in tools[0].function_declarations}
-        session_schema = decl_map["save_study_record"].parameters.properties["session_id"]
+        assert google_decls["get_tasks_today"].parameters is None
+        session_schema = google_decls["save_study_record"].parameters.properties["session_id"]
         assert session_schema.type == types.Type.STRING
         assert session_schema.nullable is True
+
+        # Compact OpenAI schema strips empty descriptions & nullable becomes union.
+        save_oai = next(
+            t for t in registry.to_openai_tools(compact=True) if t["function"]["name"] == "save_study_record"
+        )
+        props = save_oai["function"]["parameters"]["properties"]
+        assert props["session_id"]["type"] == ["string", "null"]
+        assert "description" not in props["subject"]
 
 
 # ── connect / close ────────────────────────────────────────────────────
@@ -206,7 +206,7 @@ class TestLifecycle:
         monkeypatch.setenv("GEMINI_API_KEY", "fake")
         settings = Settings(
             _env_file=None,
-            mcp_servers_file=tmp_path / "servers.json",  # absent -> vitaos fallback
+            mcp_servers_file=tmp_path / "servers.json",
             gemini_api_key="fake",
             piper_model=tmp_path / "fake.onnx",
             mcp_server_venv=venv_python,
@@ -225,12 +225,12 @@ class TestLifecycle:
         async def fake_session(read, write):
             yield mock_mcp_session
 
-        bridge = MCPBridge(settings)
+        registry = ToolRegistry(settings)
         with (
-            patch("troko_agent.mcp_bridge.stdio_client", side_effect=fake_stdio),
-            patch("troko_agent.mcp_bridge.ClientSession", side_effect=fake_session),
+            patch("troko_agent.mcp.registry.stdio_client", side_effect=fake_stdio),
+            patch("troko_agent.mcp.registry.ClientSession", side_effect=fake_session),
         ):
-            tools = await bridge.connect()
+            tools = await registry.connect()
             try:
                 assert len(tools[0].function_declarations) == 8
                 assert captured_params["params"].command == os.path.abspath(venv_python)
@@ -240,69 +240,74 @@ class TestLifecycle:
                     tmp_path / "mcp" / "src"
                 )
             finally:
-                await bridge.close()
+                await registry.close()
 
 
-# ── call_tool ──────────────────────────────────────────────────────────
+# ── call_tool & EventBus ───────────────────────────────────────────────
 
 
 class TestCallTool:
     @pytest.mark.asyncio
-    async def test_returns_text_on_success(self, sample_settings) -> None:
-        bridge = MCPBridge(sample_settings)
+    async def test_returns_text_and_emits_tool_events_on_success(self, sample_settings) -> None:
+        bus = EventBus()
+        events: list[ToolEvent] = []
+        bus.subscribe("tool_event", events.append)
+        registry = ToolRegistry(sample_settings, event_bus=bus)
 
         content = MagicMock()
         content.text = '{"path": "01 Inbox/Inbox - Test.md"}'
-        result = MagicMock()
-        result.is_error = False
-        result.content = [content]
+        result = MagicMock(is_error=False, content=[content])
 
         session = AsyncMock()
         session.call_tool = AsyncMock(return_value=result)
-        _attach(bridge, session, "capture_inbox")
+        _attach(registry, session, "capture_inbox")
 
-        out = await bridge.call_tool("capture_inbox", {"title": "Test"})
+        out = await registry.call_tool("capture_inbox", {"title": "Test"})
         assert "01 Inbox" in out
+        assert [e.status for e in events] == ["running", "ok"]
+        assert events[0].tool == "capture_inbox"
 
     @pytest.mark.asyncio
-    async def test_prefixes_error_when_is_error_true(self, sample_settings) -> None:
-        """FastMCP returns ``is_error=True`` instead of raising on tool errors."""
-        bridge = MCPBridge(sample_settings)
+    async def test_prefixes_error_and_enriches_obsidian_unreachable(self, sample_settings) -> None:
+        bus = EventBus()
+        events: list[ToolEvent] = []
+        bus.subscribe("tool_event", events.append)
+        registry = ToolRegistry(sample_settings, event_bus=bus)
 
         content = MagicMock()
-        content.text = "Error calling tool 'get_tasks_today': Obsidian unreachable"
-        result = MagicMock()
-        result.is_error = True
-        result.content = [content]
+        content.text = "Connection to Obsidian unreachable"
+        result = MagicMock(is_error=True, content=[content])
 
         session = AsyncMock()
         session.call_tool = AsyncMock(return_value=result)
-        _attach(bridge, session, "get_tasks_today")
+        _attach(registry, session, "get_tasks_today", server="vitaos")
 
-        out = await bridge.call_tool("get_tasks_today", {})
+        out = await registry.call_tool("get_tasks_today", {})
         assert out.startswith("[ERROR]")
         assert "Obsidian unreachable" in out
+        assert "open_target" in out
+        assert events[-1].status == "error"
 
     @pytest.mark.asyncio
     async def test_returns_error_when_session_none(self, sample_settings) -> None:
-        bridge = MCPBridge(sample_settings)  # connect() never ran
-        out = await bridge.call_tool("anything", {})
+        registry = ToolRegistry(sample_settings)
+        out = await registry.call_tool("anything", {})
         assert out.startswith("[ERROR]")
 
     @pytest.mark.asyncio
     async def test_returns_error_for_unknown_tool(self, sample_settings) -> None:
-        bridge = MCPBridge(sample_settings)
-        _attach(bridge, AsyncMock(), "capture_inbox")
-        out = await bridge.call_tool("nonexistent", {})
+        registry = ToolRegistry(sample_settings)
+        _attach(registry, AsyncMock(), "capture_inbox")
+        out = await registry.call_tool("nonexistent", {})
         assert "[ERROR]" in out and "Unknown tool" in out
 
     @pytest.mark.asyncio
     async def test_returns_error_on_exception(self, sample_settings) -> None:
-        bridge = MCPBridge(sample_settings)
+        registry = ToolRegistry(sample_settings)
         session = AsyncMock()
         session.call_tool = AsyncMock(side_effect=ConnectionRefusedError("Obsidian is closed"))
-        _attach(bridge, session, "capture_inbox")
-        out = await bridge.call_tool("capture_inbox", {"title": "X"})
+        _attach(registry, session, "capture_inbox")
+        out = await registry.call_tool("capture_inbox", {"title": "X"})
         assert "[ERROR]" in out
         assert "Obsidian" in out
 
@@ -321,7 +326,7 @@ def _mcp_tool(name: str, annotations: ToolAnnotations | None = None) -> McpTool:
 
 @pytest.fixture()
 def multi(tmp_path: Path, sample_settings):
-    """Build a bridge from a servers.json whose ``_open`` is faked per server."""
+    """Build a registry from a servers.json whose ``_open`` is faked per server."""
 
     def build(servers: list[dict], tools_by_server: dict[str, list[str]], broken=()):
         entries = [
@@ -330,7 +335,7 @@ def multi(tmp_path: Path, sample_settings):
         path = tmp_path / "servers.json"
         path.write_text(json.dumps({"servers": entries}))
         sample_settings.mcp_servers_file = path
-        bridge = MCPBridge(sample_settings)
+        registry = ToolRegistry(sample_settings)
         opened: list[str] = []
         closed: list[str] = []
 
@@ -343,8 +348,8 @@ def multi(tmp_path: Path, sample_settings):
             tools = [_mcp_tool(n) for n in tools_by_server[cfg.name]]
             return _Connection(cfg, stack, AsyncMock(), tools)
 
-        bridge._open = fake_open  # type: ignore[method-assign]
-        return bridge, opened, closed
+        registry._open = fake_open  # type: ignore[method-assign]
+        return registry, opened, closed
 
     return build
 
@@ -363,143 +368,140 @@ def _names(tools: list[types.Tool]) -> list[str]:
 class TestMultiServer:
     @pytest.mark.asyncio
     async def test_combines_tools_from_all_servers_with_flat_names(self, multi) -> None:
-        bridge, opened, _ = multi(
+        registry, opened, _ = multi(
             [{"name": "vitaos"}, {"name": "pc"}],
-            {"vitaos": ["capture_inbox"], "pc": ["open_app", "move_file"]},
+            {"vitaos": ["capture_inbox"], "pc": ["open_target", "move_file"]},
         )
-        tools = await bridge.connect()
+        tools = await registry.connect()
 
         assert opened == ["vitaos", "pc"]
-        assert _names(tools) == ["capture_inbox", "open_app", "move_file"]
-        assert bridge.failed_servers == {}
+        assert _names(tools) == ["capture_inbox", "open_target", "move_file"]
+        assert registry.server_tool_counts == {"vitaos": 1, "pc": 2}
+        assert registry.failed_servers == {}
 
     @pytest.mark.asyncio
     async def test_routes_each_call_to_the_owning_server(self, multi) -> None:
-        bridge, _, _ = multi(
+        registry, _, _ = multi(
             [{"name": "vitaos"}, {"name": "pc"}],
-            {"vitaos": ["capture_inbox"], "pc": ["open_app"]},
+            {"vitaos": ["capture_inbox"], "pc": ["open_target"]},
         )
-        await bridge.connect()
-        for conn in bridge._connections:
+        await registry.connect()
+        for conn in registry._connections:
             conn.session.call_tool = AsyncMock(
                 return_value=MagicMock(is_error=False, content=[MagicMock(text=conn.config.name)])
             )
 
-        assert await bridge.call_tool("open_app", {"app": "obsidian"}) == "pc"
-        assert await bridge.call_tool("capture_inbox", {"title": "x"}) == "vitaos"
-        bridge._connections[1].session.call_tool.assert_awaited_once_with(
-            "open_app", {"app": "obsidian"}
+        assert await registry.call_tool("open_target", {"target": "obsidian"}) == "pc"
+        assert await registry.call_tool("capture_inbox", {"title": "x"}) == "vitaos"
+        registry._connections[1].session.call_tool.assert_awaited_once_with(
+            "open_target", {"target": "obsidian"}
         )
 
     @pytest.mark.asyncio
     async def test_name_collision_prefixes_only_the_later_server(self, multi) -> None:
-        bridge, _, _ = multi(
+        registry, _, _ = multi(
             [{"name": "vitaos"}, {"name": "pc"}],
-            {"vitaos": ["search", "capture_inbox"], "pc": ["search", "open_app"]},
+            {"vitaos": ["search", "capture_inbox"], "pc": ["search", "open_target"]},
         )
-        tools = await bridge.connect()
+        tools = await registry.connect()
 
-        assert _names(tools) == ["search", "capture_inbox", "pc__search", "open_app"]
+        assert _names(tools) == ["search", "capture_inbox", "pc__search", "open_target"]
 
-        for conn in bridge._connections:
+        for conn in registry._connections:
             conn.session.call_tool = AsyncMock(
                 return_value=MagicMock(is_error=False, content=[MagicMock(text=conn.config.name)])
             )
-        assert await bridge.call_tool("search", {}) == "vitaos"
-        assert await bridge.call_tool("pc__search", {}) == "pc"
-        # the prefixed alias is only a Gemini-facing name: the server gets the real one
-        bridge._connections[1].session.call_tool.assert_awaited_once_with("search", {})
+        assert await registry.call_tool("search", {}) == "vitaos"
+        assert await registry.call_tool("pc__search", {}) == "pc"
+        registry._connections[1].session.call_tool.assert_awaited_once_with("search", {})
 
     @pytest.mark.asyncio
     async def test_disabled_server_is_never_started_nor_reported(self, multi) -> None:
-        bridge, opened, _ = multi(
+        registry, opened, _ = multi(
             [{"name": "vitaos"}, {"name": "pc", "enabled": False}],
-            {"vitaos": ["capture_inbox"], "pc": ["open_app"]},
+            {"vitaos": ["capture_inbox"], "pc": ["open_target"]},
         )
-        tools = await bridge.connect()
+        tools = await registry.connect()
 
         assert opened == ["vitaos"]
         assert _names(tools) == ["capture_inbox"]
-        assert bridge.failed_servers == {}
+        assert registry.failed_servers == {}
 
     @pytest.mark.asyncio
     async def test_failed_server_is_isolated_and_reported(self, multi) -> None:
-        bridge, opened, _ = multi(
+        registry, opened, _ = multi(
             [{"name": "pc"}, {"name": "vitaos"}],
             {"vitaos": ["capture_inbox"]},
             broken={"pc"},
         )
-        tools = await bridge.connect()
+        tools = await registry.connect()
 
         assert opened == ["pc", "vitaos"]
         assert _names(tools) == ["capture_inbox"]
-        assert list(bridge.failed_servers) == ["pc"]
-        assert "FileNotFoundError" in bridge.failed_servers["pc"]
+        assert list(registry.failed_servers) == ["pc"]
+        assert "FileNotFoundError" in registry.failed_servers["pc"]
 
     @pytest.mark.asyncio
     async def test_raises_when_every_enabled_server_fails(self, multi) -> None:
-        bridge, _, _ = multi(
+        registry, _, _ = multi(
             [{"name": "vitaos"}, {"name": "pc"}], {}, broken={"vitaos", "pc"}
         )
         with pytest.raises(RuntimeError, match="vitaos.*pc"):
-            await bridge.connect()
-        await bridge.close()  # must be safe after a failed connect
+            await registry.connect()
+        await registry.close()
 
     @pytest.mark.asyncio
     async def test_no_enabled_servers_means_no_tools_and_no_error(self, multi) -> None:
-        bridge, opened, _ = multi([{"name": "pc", "enabled": False}], {})
-        assert await bridge.connect() == []
+        registry, opened, _ = multi([{"name": "pc", "enabled": False}], {})
+        assert await registry.connect() == []
         assert opened == []
 
     @pytest.mark.asyncio
     async def test_connecting_twice_reconnects_instead_of_duplicating_servers(self, multi) -> None:
-        bridge, opened, closed = multi(
+        registry, opened, closed = multi(
             [{"name": "vitaos"}, {"name": "pc"}], {"vitaos": ["a"], "pc": ["b"]}
         )
-        await bridge.connect()
-        tools = await bridge.connect()
+        await registry.connect()
+        tools = await registry.connect()
 
-        assert closed == ["pc", "vitaos"]  # the first set was shut down, newest first
+        assert closed == ["pc", "vitaos"]
         assert opened == ["vitaos", "pc", "vitaos", "pc"]
-        assert len(bridge._connections) == 2
-        assert _names(tools) == ["a", "b"]  # still flat names: no self-collision prefixes
+        assert len(registry._connections) == 2
+        assert _names(tools) == ["a", "b"]
 
     @pytest.mark.asyncio
     async def test_close_shuts_servers_down_in_reverse_order(self, multi) -> None:
-        bridge, _, closed = multi(
+        registry, _, closed = multi(
             [{"name": "vitaos"}, {"name": "pc"}, {"name": "memory"}],
             {"vitaos": ["a"], "pc": ["b"], "memory": ["c"]},
         )
-        await bridge.connect()
-        await bridge.close()
+        await registry.connect()
+        await registry.close()
 
         assert closed == ["memory", "pc", "vitaos"]
-        assert await bridge.call_tool("a", {}) == "[ERROR] MCP session not initialised."
+        assert await registry.call_tool("a", {}) == "[ERROR] MCP session not initialised."
 
     @pytest.mark.asyncio
     async def test_close_keeps_going_if_one_server_fails_to_close(self, multi) -> None:
-        bridge, _, closed = multi(
+        registry, _, closed = multi(
             [{"name": "vitaos"}, {"name": "pc"}], {"vitaos": ["a"], "pc": ["b"]}
         )
-        await bridge.connect()
+        await registry.connect()
 
         async def boom() -> None:
             raise RuntimeError("no cierra")
 
-        bridge._connections[1].stack.push_async_callback(boom)
-        await bridge.close()
+        registry._connections[1].stack.push_async_callback(boom)
+        await registry.close()
 
-        assert closed == ["pc", "vitaos"]  # pc's own callback still ran, then vitaos
+        assert closed == ["pc", "vitaos"]
 
     def test_bad_servers_json_fails_at_construction(self, tmp_path: Path, sample_settings) -> None:
-        from troko_agent.config import ConfigError
-
         bad = tmp_path / "servers.json"
         bad.write_text("{ no es json")
         sample_settings.mcp_servers_file = bad
         with pytest.raises(ConfigError):
-            MCPBridge(sample_settings)
-
+            ToolRegistry(sample_settings)
 
 
 # ── confirmation flag (MCP destructiveHint) ───────────────────────────
@@ -507,55 +509,55 @@ class TestMultiServer:
 
 class TestRequiresConfirmation:
     @staticmethod
-    def _bridge(sample_settings, *tools: McpTool, server: str = "pc") -> MCPBridge:
-        bridge = MCPBridge(sample_settings)
+    def _registry(sample_settings, *tools: McpTool, server: str = "pc") -> ToolRegistry:
+        registry = ToolRegistry(sample_settings)
         cfg = MCPServerConfig(name=server, venv="/x/python", module="m", cwd="/x")
-        bridge._register(_Connection(cfg, AsyncExitStack(), AsyncMock(), list(tools)))
-        return bridge
+        registry._register(_Connection(cfg, AsyncExitStack(), AsyncMock(), list(tools)))
+        return registry
 
     def test_only_tools_the_server_explicitly_marked_destructive_need_confirmation(
         self, sample_settings
     ) -> None:
-        bridge = self._bridge(
+        registry = self._registry(
             sample_settings,
             _mcp_tool("trash_file", ToolAnnotations(destructive_hint=True)),
-            _mcp_tool("list_dir"),  # no annotations at all
+            _mcp_tool("list_dir"),
             _mcp_tool("find_files", ToolAnnotations(read_only_hint=True)),
             _mcp_tool("odd", ToolAnnotations(destructive_hint=False)),
         )
 
-        assert bridge.requires_confirmation("trash_file") is True
+        assert registry.requires_confirmation("trash_file") is True
         for name in ("list_dir", "find_files", "odd", "inexistente"):
-            assert bridge.requires_confirmation(name) is False
+            assert registry.requires_confirmation(name) is False
 
     def test_untyped_tool_objects_never_trigger_confirmation(self, sample_settings) -> None:
         loose = SimpleNamespace(
             name="x", description="d", input_schema=None, annotations=MagicMock()
         )
-        bridge = self._bridge(sample_settings, loose)  # annotations is a MagicMock
+        registry = self._registry(sample_settings, loose)
 
-        assert not bridge._confirm
+        assert not registry._confirm
 
     def test_the_flag_follows_the_exposed_name_when_a_collision_adds_a_prefix(
         self, sample_settings
     ) -> None:
-        bridge = MCPBridge(sample_settings)
+        registry = ToolRegistry(sample_settings)
         for server, tool in (
             ("vitaos", _mcp_tool("delete", None)),
             ("pc", _mcp_tool("delete", ToolAnnotations(destructive_hint=True))),
         ):
             cfg = MCPServerConfig(name=server, venv="/x/python", module="m", cwd="/x")
-            bridge._register(_Connection(cfg, AsyncExitStack(), AsyncMock(), [tool]))
+            registry._register(_Connection(cfg, AsyncExitStack(), AsyncMock(), [tool]))
 
-        assert bridge.requires_confirmation("delete") is False  # vitaos's own, harmless
-        assert bridge.requires_confirmation("pc__delete") is True
+        assert registry.requires_confirmation("delete") is False
+        assert registry.requires_confirmation("pc__delete") is True
 
     @pytest.mark.asyncio
     async def test_close_forgets_the_flags(self, sample_settings) -> None:
-        bridge = self._bridge(
+        registry = self._registry(
             sample_settings, _mcp_tool("trash_file", ToolAnnotations(destructive_hint=True))
         )
 
-        await bridge.close()
+        await registry.close()
 
-        assert bridge.requires_confirmation("trash_file") is False
+        assert registry.requires_confirmation("trash_file") is False

@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 
 import pytest
-
 from troko_agent.config import ConfigError, Settings
 
 
@@ -249,3 +248,19 @@ class TestSystemPromptForPcControl:
         self, sample_settings: Settings
     ) -> None:
         assert "No confirmes ni descartes por tu cuenta" in sample_settings.system_prompt
+
+    def test_system_prompt_covers_markdown_reading_and_semantic_vitaos_organization(
+        self, sample_settings: Settings
+    ) -> None:
+        prompt = sample_settings.system_prompt
+        for tool in ("read_note", "read_text_file", "list_vault", "list_dir", "move_file"):
+            assert tool in prompt
+        assert "00 System" in prompt
+
+    def test_gateway_and_budget_defaults(self, sample_settings: Settings) -> None:
+        assert sample_settings.ws_host == "127.0.0.1"
+        assert sample_settings.ws_port == 8765
+        assert sample_settings.ws_heartbeat_interval == 5.0
+        assert sample_settings.max_tool_iterations == 12
+        assert sample_settings.groq_tpm_limit == 7500
+        assert sample_settings.listen_timeout_seconds == 10.0

@@ -1,15 +1,27 @@
-"""The confirmation barrier: destructive tools are held until the user says yes."""
+"""Deterministic confirmation barrier & Spanish fuzzy/phonetic matching tests."""
+
+from __future__ import annotations
 
 import json
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from google.genai import types
+from troko_agent.agent import TrokoAgent
+from troko_agent.core.events import (
+    AgentState,
+    ConfirmationRequestEvent,
+    ConfirmationResponseEvent,
+    EventBus,
+)
+from troko_agent.core.state_machine import (
+    ConfirmationDecision,
+    classify_confirmation,
+)
 
 from tests.conftest import make_gemini_response
-from troko_agent.agent import TrokoAgent, reads_as_yes
 
-DESTRUCTIVE = {"trash_file", "move_file"}
+DESTRUCTIVE = {"trash_file", "move_file", "apply_organize"}
 
 
 @pytest.fixture()
@@ -19,67 +31,126 @@ def bridge() -> AsyncMock:
     b.close = AsyncMock()
     b.call_tool = AsyncMock(return_value='{"ok": true}')
     b.requires_confirmation = MagicMock(side_effect=lambda name: name in DESTRUCTIVE)
+    b.server_for = MagicMock(return_value="pc")
     return b
 
 
 @pytest.fixture()
 def agent(sample_settings, bridge) -> TrokoAgent:
     sample_settings.llm_cascade = ["google:gemini-3.8-flash"]
-    a = TrokoAgent(sample_settings, bridge)
-    a._client = MagicMock()
+    bus = EventBus()
+    a = TrokoAgent(sample_settings, bridge, event_bus=bus)
+    a._cascade._client = MagicMock()
     a._initialized = True
     return a
 
 
 def script(agent: TrokoAgent, *responses) -> MagicMock:
-    agent._client.models.generate_content.side_effect = list(responses)
-    return agent._client.models.generate_content
+    agent._cascade._client.models.generate_content.side_effect = list(responses)
+    return agent._cascade._client.models.generate_content
 
 
 def trash(path: str = "~/a.txt"):
     return make_gemini_response(function_calls=[("trash_file", {"path": path})])
 
 
-class TestReadsAsYes:
+class TestClassifyConfirmation:
     @pytest.mark.parametrize(
         "text",
         [
-            "sí", "Sí.", "si", "dale", "claro que sí", "Sí, por favor", "de acuerdo", "hazlo",
-            "adelante", "OK", "okay", "vale", "confirmo", "sí hazlo ya", "por favor, sí",
-            "Claro", "Sí, claro",
+            "sí",
+            "Sí.",
+            "si",
+            "Si aplcar",
+            "sí, aplicar",
+            "aplicar",
+            "aplcar",
+            "dale",
+            "claro que sí",
+            "Sí, por favor",
+            "de acuerdo",
+            "hazlo",
+            "haslo",
+            "adelante",
+            "OK",
+            "okay",
+            "vale",
+            "confirmo",
+            "confrmo",
+            "procede",
+            "prosed",
+            "exacto",
+            "sí hazlo ya",
+            "por favor, sí",
+            "Claro",
+            "Sí, claro",
         ],
-    )  # fmt: skip
-    def test_clear_yes(self, text: str) -> None:
-        assert reads_as_yes(text)
+    )
+    def test_clear_and_fuzzy_approvals(self, text: str) -> None:
+        assert classify_confirmation(text) == ConfirmationDecision.APPROVE
 
     @pytest.mark.parametrize(
         "text",
         [
-            "no", "no, déjalo", "No gracias", "si mañana puedo", "sí pero mejor muévelo",
-            "", "   ", "quiero otra cosa", "sí sí sí sí sí sí sí", "¿qué hora es?", "no sé",
-            "claro, pero antes dime la hora", "hazlo después", "ok, y también borra el otro",
+            "no",
+            "no, déjalo",
+            "No gracias",
+            "cancela",
+            "cansela",
+            "descarta",
+            "descartalo",
+            "para",
+            "mejor no",
+            "detente",
+            "no sé",
         ],
-    )  # fmt: skip
-    def test_anything_else_is_not_a_yes(self, text: str) -> None:
-        assert not reads_as_yes(text)
+    )
+    def test_clear_and_fuzzy_rejections(self, text: str) -> None:
+        assert classify_confirmation(text) == ConfirmationDecision.REJECT
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "si mañana puedo",
+            "sí pero mejor muévelo",
+            "sí pero en otra carpeta",
+            "",
+            "   ",
+            "quiero otra cosa",
+            "sí sí sí sí sí sí sí",
+            "¿qué hora es?",
+            "claro, pero antes dime la hora",
+            "hazlo después",
+            "ok, y también borra el otro",
+        ],
+    )
+    def test_ambiguous_or_conditional_never_approves(self, text: str) -> None:
+        assert classify_confirmation(text) == ConfirmationDecision.UNCLEAR
 
 
 class TestHolding:
     @pytest.mark.asyncio
-    async def test_a_destructive_call_is_held_not_executed(self, agent, bridge) -> None:
+    async def test_a_destructive_call_is_held_and_transitions_to_awaiting_confirmation(
+        self, agent, bridge
+    ) -> None:
+        events = []
+        agent.event_bus.subscribe("confirmation_request", events.append)
         script(agent, trash(), make_gemini_response(text="¿Mando ~/a.txt a la papelera?"))
 
         reply = await agent.process_turn("Borra a.txt")
 
         assert reply == "¿Mando ~/a.txt a la papelera?"
         bridge.call_tool.assert_not_awaited()
+        assert agent.state == AgentState.AWAITING_CONFIRMATION
         assert agent.pending_actions == [{"name": "trash_file", "args": {"path": "~/a.txt"}}]
-        (tool_msg,) = [m for m in agent._history if m["role"] == "tool"]
-        assert "CONFIRMACIÓN REQUERIDA" in tool_msg["content"]
-        assert "NO se ha ejecutado" in tool_msg["content"]
+        assert len(events) == 1
+        assert isinstance(events[0], ConfirmationRequestEvent)
+        assert events[0].targets == ["~/a.txt"]
 
     @pytest.mark.asyncio
-    async def test_safe_tools_still_run_immediately_next_to_a_held_one(self, agent, bridge) -> None:
+    async def test_safe_tools_still_run_immediately_next_to_a_held_one(
+        self, agent, bridge
+    ) -> None:
         script(
             agent,
             make_gemini_response(
@@ -140,92 +211,140 @@ class TestHolding:
         assert await agent.process_turn("Borra a.txt") == "¿Seguro que lo mando a la papelera?"
 
 
-class TestAnswering:
+class TestDeterministicResolution:
     async def hold(self, agent, path: str = "~/a.txt") -> None:
         script(agent, trash(path), make_gemini_response(text=f"¿Mando {path} a la papelera?"))
         await agent.process_turn(f"Borra {path}")
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("answer", ["sí", "Sí, por favor", "dale", "claro que sí", "hazlo"])
-    async def test_a_yes_runs_the_held_action_with_its_exact_arguments(
+    @pytest.mark.parametrize(
+        "answer",
+        ["sí", "Si aplcar", "Sí, por favor", "dale", "claro que sí", "hazlo", "confirmo", "procede"],
+    )
+    async def test_fuzzy_and_exact_yes_runs_deterministically_without_calling_llm(
         self, agent, bridge, answer: str
     ) -> None:
         await self.hold(agent)
-        generate = script(agent, make_gemini_response(text="Listo, está en la papelera."))
+        bridge.call_tool.return_value = '{"ok": true, "trashed": "~/a.txt"}'
+        generate = agent._cascade._client.models.generate_content
+        generate.reset_mock()
 
         reply = await agent.process_turn(answer)
 
-        assert reply == "Listo, está en la papelera."
+        assert "papelera" in reply.lower()
         bridge.call_tool.assert_awaited_once_with("trash_file", {"path": "~/a.txt"})
+        generate.assert_not_called()  # NEVER re-injected to LLM
         assert agent.pending_actions == []
-        # the model saw the real result before answering
-        sent = generate.call_args.kwargs["contents"]
-        assert any("trash_file" in part.text for c in sent for part in c.parts if part.text)
+        assert agent.state == AgentState.IDLE
 
     @pytest.mark.asyncio
-    async def test_history_stays_well_formed_after_a_confirmed_action(self, agent) -> None:
-        await self.hold(agent)
-        script(agent, make_gemini_response(text="Hecho."))
+    async def test_propose_organize_followed_by_si_aplcar_never_loops_or_loses_plan_id(
+        self, agent, bridge
+    ) -> None:
+        """Bug #3 regression: Whisper 'Si aplcar' must apply the staged plan, not loop."""
+        bridge.call_tool.side_effect = [
+            json.dumps({"ok": True, "plan_id": "20261204-124702-954ef5", "total_moves": 3}),
+            json.dumps({"ok": True, "plan_id": "20261204-124702-954ef5", "moved": 3}),
+        ]
+        # Suppose the LLM forgot to invoke apply_organize after propose_organize!
+        script(
+            agent,
+            make_gemini_response(function_calls=[("propose_organize", {"path": "~/Descargas"})]),
+            make_gemini_response(text="Tengo un plan para mover 3 archivos. ¿Lo aplico?"),
+        )
 
-        await agent.process_turn("sí")
+        r1 = await agent.process_turn("Organiza Descargas")
+        assert "¿Lo aplico?" in r1
+        assert agent.state == AgentState.AWAITING_CONFIRMATION
+        assert agent.pending_actions == [
+            {"name": "apply_organize", "args": {"plan_id": "20261204-124702-954ef5"}}
+        ]
 
-        assert [m["role"] for m in agent._history] == [
-            "user", "assistant", "tool", "assistant",  # the proposal turn
-            "user", "assistant", "tool", "assistant",  # "sí" -> confirmed run -> answer
-        ]  # fmt: skip
+        generate = agent._cascade._client.models.generate_content
+        generate.reset_mock()
+
+        r2 = await agent.process_turn("Si aplcar")
+        assert "3 archivos" in r2
+        assert "plan_id" not in r2.lower()
+        generate.assert_not_called()
+        bridge.call_tool.assert_awaited_with(
+            "apply_organize", {"plan_id": "20261204-124702-954ef5"}
+        )
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "answer", ["no", "no, déjalo", "mejor no", "¿qué hora es?", "sí pero en otra carpeta"]
-    )
-    async def test_anything_but_a_clear_yes_cancels_the_action(
+    @pytest.mark.parametrize("answer", ["no", "cancela", "descarta", "para", "mejor no", "no, déjalo"])
+    async def test_rejections_cancel_deterministically_without_calling_llm(
         self, agent, bridge, answer: str
     ) -> None:
         await self.hold(agent)
-        script(agent, make_gemini_response(text="De acuerdo."))
+        generate = agent._cascade._client.models.generate_content
+        generate.reset_mock()
 
-        await agent.process_turn(answer)
+        reply = await agent.process_turn(answer)
 
+        assert "cancelada" in reply.lower()
         bridge.call_tool.assert_not_awaited()
+        generate.assert_not_called()
         assert agent.pending_actions == []
+        assert agent.state == AgentState.IDLE
 
     @pytest.mark.asyncio
-    async def test_a_yes_later_does_not_resurrect_a_cancelled_action(self, agent, bridge) -> None:
+    async def test_rejection_auto_discards_staged_organize_plan(self, agent, bridge) -> None:
+        bridge.call_tool.side_effect = [
+            json.dumps({"ok": True, "plan_id": "20261204-124702-954ef5", "total_moves": 2}),
+            json.dumps({"ok": True, "discarded": True}),
+        ]
+        script(
+            agent,
+            make_gemini_response(function_calls=[("propose_organize", {"path": "~/Descargas"})]),
+            make_gemini_response(
+                function_calls=[("apply_organize", {"plan_id": "20261204-124702-954ef5"})]
+            ),
+            make_gemini_response(text="¿Aplico el plan?"),
+        )
+        await agent.process_turn("Organiza Descargas")
+
+        reply = await agent.process_turn("cancela")
+        assert "cancelada" in reply.lower()
+        bridge.call_tool.assert_awaited_with(
+            "discard_organize", {"plan_id": "20261204-124702-954ef5"}
+        )
+
+    @pytest.mark.asyncio
+    async def test_unrelated_question_cancels_pending_and_yes_later_does_not_resurrect(
+        self, agent, bridge
+    ) -> None:
         await self.hold(agent)
         script(agent, make_gemini_response(text="Son las tres."))
-        await agent.process_turn("¿qué hora es?")  # the held action expires here
+        r1 = await agent.process_turn("¿qué hora es?")
+        assert r1 == "Son las tres."
+        assert agent.pending_actions == []
+
         script(agent, make_gemini_response(text="Perfecto."))
-
         await agent.process_turn("sí")
-
         bridge.call_tool.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_conditional_modifier_cancels_pending_without_executing(
+        self, agent, bridge
+    ) -> None:
+        await self.hold(agent)
+        generate = agent._cascade._client.models.generate_content
+        generate.reset_mock()
+
+        reply = await agent.process_turn("sí pero en otra carpeta")
+        assert "cancelé" in reply.lower()
+        bridge.call_tool.assert_not_awaited()
+        generate.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_a_confirmation_works_once(self, agent, bridge) -> None:
         await self.hold(agent)
-        script(agent, make_gemini_response(text="Hecho."))
         await agent.process_turn("sí")
         script(agent, make_gemini_response(text="Vale."))
-
         await agent.process_turn("sí")
 
         bridge.call_tool.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_the_model_cannot_swap_the_arguments_after_the_yes(self, agent, bridge) -> None:
-        await self.hold(agent, "~/a.txt")
-        script(
-            agent,
-            trash("~/importante.txt"),  # the model tries a different file in the same turn
-            make_gemini_response(text="¿Mando también importante.txt?"),
-        )
-
-        await agent.process_turn("sí")
-
-        bridge.call_tool.assert_awaited_once_with("trash_file", {"path": "~/a.txt"})
-        assert agent.pending_actions == [
-            {"name": "trash_file", "args": {"path": "~/importante.txt"}}
-        ]
 
     @pytest.mark.asyncio
     async def test_all_held_actions_run_in_order_on_a_yes(self, agent, bridge) -> None:
@@ -240,26 +359,34 @@ class TestAnswering:
             make_gemini_response(text="¿Hago las dos?"),
         )
         await agent.process_turn("Haz las dos")
-        script(agent, make_gemini_response(text="Hechas."))
 
         await agent.process_turn("sí")
 
         assert [c.args[0] for c in bridge.call_tool.await_args_list] == ["trash_file", "move_file"]
 
     @pytest.mark.asyncio
-    async def test_a_yes_with_nothing_held_is_just_a_message(self, agent, bridge) -> None:
-        script(agent, make_gemini_response(text="¿Un sí a qué?"))
+    async def test_gui_or_hardware_button_resolve_confirmation_directly(
+        self, agent, bridge
+    ) -> None:
+        responses = []
+        agent.event_bus.subscribe("confirmation_response", responses.append)
+        await self.hold(agent)
+        action_id = agent.state_machine.pending.action_id
 
-        await agent.process_turn("sí")
+        reply = await agent.resolve_confirmation(action_id, "approve", source="hardware_button")
 
-        bridge.call_tool.assert_not_awaited()
+        assert "Acción completada" in reply or "papelera" in reply
+        bridge.call_tool.assert_awaited_once_with("trash_file", {"path": "~/a.txt"})
+        assert len(responses) == 1
+        assert isinstance(responses[0], ConfirmationResponseEvent)
+        assert responses[0].source == "hardware_button"
+        assert responses[0].decision == "approve"
 
     @pytest.mark.asyncio
     async def test_held_actions_are_logged_where_the_user_can_see_them(
         self, agent, caplog: pytest.LogCaptureFixture
     ) -> None:
         await self.hold(agent)
-        script(agent, make_gemini_response(text="Hecho."))
         with caplog.at_level("WARNING"):
             await agent.process_turn("sí")
 

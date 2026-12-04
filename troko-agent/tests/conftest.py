@@ -7,9 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from mcp.types import Tool as McpTool
-
 from troko_agent.config import Settings
-
 
 # ── Settings fixture ───────────────────────────────────────────────────
 

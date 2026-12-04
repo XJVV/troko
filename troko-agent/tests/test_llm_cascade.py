@@ -1,4 +1,4 @@
-"""Tests for Troko's multi-provider LLM cascade, 429 rotation, and history window."""
+"""Tests for Troko's canonical history, multi-provider LLM cascade, TPM & fallback."""
 
 from __future__ import annotations
 
@@ -11,10 +11,17 @@ import httpx
 import pytest
 from google.genai import errors as genai_errors
 from google.genai import types
-
-from tests.conftest import make_gemini_response
 from troko_agent.agent import TrokoAgent
 from troko_agent.config import DEFAULT_LLM_CASCADE, ConfigError, Settings
+from troko_agent.llm.canonical_history import (
+    CanonicalHistory,
+    ToolCallPart,
+    to_google_contents,
+    to_groq_messages,
+)
+from troko_agent.llm.cascade import _gemini_tools_to_openai
+
+from tests.conftest import make_gemini_response
 
 
 @pytest.fixture()
@@ -42,6 +49,7 @@ def mock_bridge() -> MagicMock:
     bridge.call_tool = AsyncMock(return_value="Estudiar Álgebra")
     bridge.close = AsyncMock()
     bridge.requires_confirmation = MagicMock(return_value=False)
+    bridge.server_for = MagicMock(return_value="vitaos")
     return bridge
 
 
@@ -85,13 +93,55 @@ class TestCascadeConfig:
             sample_settings.resolve_llm_cascade()
 
 
+class TestCanonicalHistorySerializers:
+    def test_groq_messages_clips_historical_tool_outputs_and_drops_orphans(self) -> None:
+        h = CanonicalHistory()
+        h.add_user("Turno 1")
+        h.add_assistant_tool_calls(
+            [ToolCallPart(id="c1", name="read_note", arguments={"path": "a.md"})],
+            provider_model="groq:openai/gpt-oss-120b",
+        )
+        h.add_tool_result("c1", "read_note", "Z" * 2000)
+        h.add_assistant_text("Resumen 1", provider_model="groq:openai/gpt-oss-120b")
+        h.add_user("Turno 2")
+        h.add_assistant_tool_calls(
+            [ToolCallPart(id="c2", name="read_note", arguments={"path": "b.md"})],
+            provider_model="groq:openai/gpt-oss-120b",
+        )
+        h.add_tool_result("c2", "read_note", "W" * 1500)
+
+        groq_msgs = to_groq_messages(
+            h.messages, "Eres Troko", max_historical_tool_chars=200
+        )
+        tool_msgs = [m for m in groq_msgs if m["role"] == "tool"]
+        assert len(tool_msgs[0]["content"]) < 250  # historical turn clipped
+        assert len(tool_msgs[1]["content"]) == 1500  # current turn kept intact
+
+    def test_google_contents_enforces_alternating_roles_after_groq_tools(self) -> None:
+        """Bug #4: Groq tool exchanges + dangling user turns never break Gemini turn order."""
+        h = CanonicalHistory()
+        h.add_user("Lee Architecture.md")
+        h.add_assistant_tool_calls(
+            [ToolCallPart(id="g1", name="read_note", arguments={"path": "Architecture.md"})],
+            provider_model="groq:openai/gpt-oss-120b",
+        )
+        h.add_tool_result("g1", "read_note", "# Arch")
+        h.add_user("Y mueve E.T.pdf a 05 References")  # consecutive user before model reply
+
+        contents = to_google_contents(h.messages, "gemini-3.5-flash-lite")
+        roles = [c.role for c in contents]
+        assert roles[0] == "user"
+        assert all(roles[i] != roles[i + 1] for i in range(len(roles) - 1))
+        assert all(part.text for c in contents for part in c.parts if part.text is not None)
+
+
 class TestCascadeRuntime:
     @pytest.mark.asyncio
     async def test_rotates_horizontally_on_daily_429_and_remembers_exhaustion(
         self, cascade_settings: Settings, mock_bridge: MagicMock
     ) -> None:
         cascade_settings.llm_cascade = ["google:gemini-3.8-flash", "google:gemini-3.6-flash"]
-        with patch("troko_agent.agent.genai.Client") as mock_client_cls:
+        with patch("troko_agent.llm.cascade.genai.Client") as mock_client_cls:
             mock_client = MagicMock()
             mock_client_cls.return_value = mock_client
 
@@ -115,7 +165,6 @@ class TestCascadeRuntime:
 
         assert r1 == "Listo en 3.6."
         assert r2 == "Listo en 3.6."
-        # Second turn goes straight to gemini-3.6-flash without wasting a call on 3.8
         assert called_models == ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.6-flash"]
         assert "google:gemini-3.8-flash" in agent.exhausted_models
 
@@ -135,7 +184,6 @@ class TestCascadeRuntime:
             body = json.loads(request.content.decode("utf-8"))
             groq_payloads.append(body)
             if body["model"] == "openai/gpt-oss-120b":
-                # First call asks for MCP tool, second hits daily TPD limit
                 has_tool_result = any(m["role"] == "tool" for m in body["messages"])
                 if not has_tool_result:
                     return httpx.Response(
@@ -166,7 +214,6 @@ class TestCascadeRuntime:
                     json={"error": {"message": "Rate limit reached for tokens per day (TPD)"}},
                 )
 
-            # Qwen receives the full tool result history and answers without <think>
             return httpx.Response(
                 200,
                 json={
@@ -181,7 +228,7 @@ class TestCascadeRuntime:
                 },
             )
 
-        with patch("troko_agent.agent.genai.Client") as mock_client_cls:
+        with patch("troko_agent.llm.cascade.genai.Client") as mock_client_cls:
             mock_client = MagicMock()
             mock_client.models.generate_content.side_effect = _api_error(
                 429, "Quota exceeded PerDay"
@@ -190,9 +237,9 @@ class TestCascadeRuntime:
 
             agent = TrokoAgent(cascade_settings, mock_bridge)
             await agent.initialize()
-            assert agent._http is not None
-            await agent._http.aclose()
-            agent._http = httpx.AsyncClient(
+            assert agent._cascade._http is not None
+            await agent._cascade._http.aclose()
+            agent._cascade._http = httpx.AsyncClient(
                 base_url=cascade_settings.groq_base_url,
                 transport=httpx.MockTransport(groq_handler),
             )
@@ -207,11 +254,45 @@ class TestCascadeRuntime:
         assert groq_payloads[-1]["reasoning_effort"] == "none"
 
     @pytest.mark.asyncio
+    async def test_proactive_tpm_protection_rotates_before_exceeding_groq_8k_limit(
+        self, cascade_settings: Settings, mock_bridge: MagicMock
+    ) -> None:
+        cascade_settings.llm_cascade = [
+            "groq:openai/gpt-oss-120b",
+            "google:gemini-3.5-flash-lite",
+        ]
+        cascade_settings.groq_tpm_limit = 5000
+        seen_providers: list[str] = []
+
+        def groq_handler(request: httpx.Request) -> httpx.Response:
+            seen_providers.append("groq")
+            return httpx.Response(
+                200,
+                json={
+                    "usage": {"total_tokens": 4800},
+                    "choices": [{"message": {"content": "Primera."}}],
+                },
+            )
+
+        def google_gen(*, model: str, contents, config):
+            seen_providers.append("google")
+            return make_gemini_response(text="Segunda desde Gemini.")
+
+        async with _agent(
+            cascade_settings, mock_bridge, generate=google_gen, groq_handler=groq_handler
+        ) as (agent, _):
+            assert await agent.process_turn("Uno") == "Primera."
+            # Rolling 60s window now holds 4800 tokens; next turn rotates proactively to Gemini!
+            assert await agent.process_turn("Dos") == "Segunda desde Gemini."
+
+        assert seen_providers == ["groq", "google"]
+
+    @pytest.mark.asyncio
     async def test_gemma4_omits_thinking_config(
         self, sample_settings: Settings, mock_bridge: MagicMock
     ) -> None:
         sample_settings.llm_cascade = ["google:gemma-4-31b-it"]
-        with patch("troko_agent.agent.genai.Client") as mock_client_cls:
+        with patch("troko_agent.llm.cascade.genai.Client") as mock_client_cls:
             mock_client = MagicMock()
             mock_client.models.generate_content.return_value = make_gemini_response(
                 text="Respuesta desde Gemma 4."
@@ -234,21 +315,17 @@ class TestCascadeRuntime:
     ) -> None:
         sample_settings.max_history_messages = 3
         agent = TrokoAgent(sample_settings, mock_bridge)
-        agent._history = [
-            {"role": "user", "content": "Turno 1"},
-            {"role": "assistant", "content": "Resp 1"},
-            {"role": "user", "content": "Turno 2"},
-            {
-                "role": "assistant",
-                "content": None,
-                "tool_calls": [{"id": "c1", "name": "get_tasks_today", "args": {}}],
-            },
-            {"role": "tool", "tool_call_id": "c1", "name": "get_tasks_today", "content": "OK"},
-            {"role": "assistant", "content": "Listo."},
-        ]
-        trimmed = agent._windowed_history()
-        assert trimmed[0]["role"] == "user"
-        assert trimmed[0]["content"] == "Turno 2"
+        h = agent.history
+        h.add_user("Turno 1")
+        h.add_assistant_text("Resp 1")
+        h.add_user("Turno 2")
+        h.add_assistant_tool_calls([ToolCallPart(id="c1", name="get_tasks_today")])
+        h.add_tool_result("c1", "get_tasks_today", "OK")
+        h.add_assistant_text("Listo.")
+
+        trimmed = h.windowed(sample_settings.max_history_messages)
+        assert trimmed[0].role == "user"
+        assert trimmed[0].content == "Turno 2"
 
 
 # ── resilience: classification, cooldowns, signatures, error mapping ───
@@ -281,7 +358,7 @@ async def _agent(
     clock: FakeClock | None = None,
     groq_handler=None,
 ) -> AsyncIterator[tuple[TrokoAgent, MagicMock]]:
-    with patch("troko_agent.agent.genai.Client") as client_cls:
+    with patch("troko_agent.llm.cascade.genai.Client") as client_cls:
         client = MagicMock()
         client_cls.return_value = client
         if generate is not None:
@@ -289,8 +366,8 @@ async def _agent(
         agent = TrokoAgent(settings, bridge, **({"clock": clock} if clock else {}))
         await agent.initialize()
     if groq_handler is not None:
-        await agent._http.aclose()
-        agent._http = httpx.AsyncClient(
+        await agent._cascade._http.aclose()
+        agent._cascade._http = httpx.AsyncClient(
             base_url=settings.groq_base_url, transport=httpx.MockTransport(groq_handler)
         )
     try:
@@ -300,7 +377,6 @@ async def _agent(
 
 
 def _function_parts(contents: list) -> list:
-    """Every function_call / function_response part inside *contents*."""
     return [
         part
         for content in contents
@@ -311,8 +387,6 @@ def _function_parts(contents: list) -> list:
 
 
 def _recorder(models: list[str], failing: dict[str, Exception]):
-    """generate_content stub: raises ``failing[model]`` or answers with plain text."""
-
     def generate(*, model: str, contents, config):
         models.append(model)
         if model in failing:
@@ -327,24 +401,24 @@ class TestRateLimitHandling:
     async def test_generic_google_429_is_a_short_cooldown_not_a_daily_exhaustion(
         self, sample_settings: Settings, mock_bridge: MagicMock
     ) -> None:
-        """Every free-tier 429 says "exceeded your current quota": that is not a daily limit."""
         sample_settings.llm_cascade = TWO_MODELS
         clock, models = FakeClock(), []
         generate = _recorder(models, {"gemini-3.8-flash": _api_error(429, GENERIC_QUOTA)})
 
-        with patch("troko_agent.agent.asyncio.sleep", new_callable=AsyncMock):
+        with patch("troko_agent.llm.cascade.asyncio.sleep", new_callable=AsyncMock):
             async with _agent(sample_settings, mock_bridge, generate=generate, clock=clock) as (
-                agent, _
+                agent,
+                _,
             ):
                 assert await agent.process_turn("Hola") == "ok gemini-3.6-flash"
                 assert "google:gemini-3.8-flash" in agent.exhausted_models
 
-                clock.now += 30  # still cooling down: straight to 3.6
+                clock.now += 30
                 models.clear()
                 await agent.process_turn("Otra")
                 assert models == ["gemini-3.6-flash"]
 
-                clock.now += 40  # > 60 s since the failure: 3.8 gets another chance
+                clock.now += 40
                 models.clear()
                 await agent.process_turn("Otra más")
                 assert models[0] == "gemini-3.8-flash"
@@ -361,17 +435,18 @@ class TestRateLimitHandling:
         )
 
         async with _agent(sample_settings, mock_bridge, generate=generate, clock=clock) as (
-            agent, _
+            agent,
+            _,
         ):
             await agent.process_turn("Hola")
-            assert models == ["gemini-3.8-flash", "gemini-3.6-flash"]  # no pointless wait/retry
+            assert models == ["gemini-3.8-flash", "gemini-3.6-flash"]
 
             clock.now += 30 * 60
             models.clear()
             await agent.process_turn("Otra")
             assert models == ["gemini-3.6-flash"]
 
-            clock.now += 31 * 60  # > 1 h: probe the preferred model again
+            clock.now += 31 * 60
             models.clear()
             await agent.process_turn("Otra más")
             assert models[0] == "gemini-3.8-flash"
@@ -391,7 +466,7 @@ class TestRateLimitHandling:
                 raise _api_error(429, f"{GENERIC_QUOTA} Please retry in 2s")
             return make_gemini_response(text="listo")
 
-        with patch("troko_agent.agent.asyncio.sleep", new_callable=AsyncMock) as sleep:
+        with patch("troko_agent.llm.cascade.asyncio.sleep", new_callable=AsyncMock) as sleep:
             async with _agent(sample_settings, mock_bridge, generate=generate) as (agent, _):
                 assert await agent.process_turn("Hola") == "listo"
 
@@ -408,7 +483,7 @@ class TestRateLimitHandling:
             models, {"gemini-3.8-flash": _api_error(429, f"{GENERIC_QUOTA} Please retry in 46s")}
         )
 
-        with patch("troko_agent.agent.asyncio.sleep", new_callable=AsyncMock) as sleep:
+        with patch("troko_agent.llm.cascade.asyncio.sleep", new_callable=AsyncMock) as sleep:
             async with _agent(sample_settings, mock_bridge, generate=generate) as (agent, _):
                 assert await agent.process_turn("Hola") == "ok gemini-3.6-flash"
 
@@ -425,7 +500,8 @@ class TestRateLimitHandling:
         generate = _recorder(models, {"gemini-3.8-flash": _api_error(429, msg)})
 
         async with _agent(sample_settings, mock_bridge, generate=generate, clock=clock) as (
-            agent, _
+            agent,
+            _,
         ):
             await agent.process_turn("Hola")
             clock.now += 3 * 3600
@@ -443,20 +519,21 @@ class TestOtherFailures:
         clock, models = FakeClock(), []
         generate = _recorder(models, {"gemini-3.8-flash": _server_error(503)})
 
-        with patch("troko_agent.agent.asyncio.sleep", new_callable=AsyncMock) as sleep:
+        with patch("troko_agent.llm.cascade.asyncio.sleep", new_callable=AsyncMock) as sleep:
             async with _agent(sample_settings, mock_bridge, generate=generate, clock=clock) as (
-                agent, _
+                agent,
+                _,
             ):
                 assert await agent.process_turn("Hola") == "ok gemini-3.6-flash"
 
                 assert models == ["gemini-3.8-flash"] * 3 + ["gemini-3.6-flash"]
                 assert [c.args[0] for c in sleep.await_args_list] == [1.0, 2.0]
 
-                models.clear()  # next turn does not pay the 3 attempts again...
+                models.clear()
                 await agent.process_turn("Otra")
                 assert models == ["gemini-3.6-flash"]
 
-                clock.now += 181  # ...until the 180s transient cooldown has passed
+                clock.now += 181
                 models.clear()
                 await agent.process_turn("Otra más")
                 assert models[0] == "gemini-3.8-flash"
@@ -469,7 +546,7 @@ class TestOtherFailures:
         models: list[str] = []
         generate = _recorder(models, {"gemini-3.8-flash": httpx.ReadTimeout("timed out")})
 
-        with patch("troko_agent.agent.asyncio.sleep", new_callable=AsyncMock):
+        with patch("troko_agent.llm.cascade.asyncio.sleep", new_callable=AsyncMock):
             async with _agent(sample_settings, mock_bridge, generate=generate) as (agent, _):
                 assert await agent.process_turn("Hola") == "ok gemini-3.6-flash"
 
@@ -484,7 +561,8 @@ class TestOtherFailures:
         generate = _recorder(models, {"gemini-3.8-flash": _api_error(404, "model not found")})
 
         async with _agent(sample_settings, mock_bridge, generate=generate, clock=clock) as (
-            agent, _
+            agent,
+            _,
         ):
             await agent.process_turn("Hola")
             clock.now += 24 * 3600
@@ -505,13 +583,15 @@ class TestOtherFailures:
             if model == "openai/gpt-oss-120b":
                 return httpx.Response(
                     400,
-                    json={"error": {"message": "Failed to call a function", "code": "tool_use_failed"}},
+                    json={
+                        "error": {"message": "Failed to call a function", "code": "tool_use_failed"}
+                    },
                 )
             return httpx.Response(200, json={"choices": [{"message": {"content": "Hecho."}}]})
 
         async with _agent(cascade_settings, mock_bridge, groq_handler=groq_handler) as (agent, _):
             assert await agent.process_turn("Hola") == "Hecho."
-            assert agent.exhausted_models == frozenset()  # a malformed call is not a dead model
+            assert agent.exhausted_models == frozenset()
             await agent.process_turn("Otra")
 
         assert models == ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"] * 2
@@ -532,7 +612,6 @@ class TestGeminiThoughtSignatures:
     async def test_function_call_content_is_replayed_with_its_thought_signature(
         self, sample_settings: Settings, mock_bridge: MagicMock
     ) -> None:
-        """Gemini 3 answers HTTP 400 if a function call comes back without its signature."""
         sample_settings.llm_cascade = ["google:gemini-3.8-flash"]
         model_content = types.Content(
             role="model",
@@ -560,8 +639,8 @@ class TestGeminiThoughtSignatures:
     async def test_a_gemini_model_taking_over_after_groq_gets_the_tool_exchange_as_text(
         self, cascade_settings: Settings, mock_bridge: MagicMock
     ) -> None:
-        """Groq's tool call has no signature: Gemini must see it as text, not as a function call."""
-        cascade_settings.llm_cascade = ["groq:openai/gpt-oss-120b", "google:gemini-3.8-flash"]
+        """Bug #4: Groq hits 8K TPM mid-turn -> Gemini fallback receives valid plain text."""
+        cascade_settings.llm_cascade = ["groq:openai/gpt-oss-120b", "google:gemini-3.5-flash-lite"]
         mock_bridge.call_tool.return_value = "Álgebra y Física"
         sent: list[list] = []
 
@@ -573,14 +652,18 @@ class TestGeminiThoughtSignatures:
             body = json.loads(request.content)
             if any(m["role"] == "tool" for m in body["messages"]):
                 return httpx.Response(
-                    429, json={"error": {"message": "Rate limit on tokens per day (TPD)"}}
+                    429, json={"error": {"message": "Rate limit on tokens per minute (TPM)"}}
                 )
-            call = {"id": "c1", "type": "function", "function": {"name": "get_tasks_today", "arguments": "{}"}}
+            call = {
+                "id": "c1",
+                "type": "function",
+                "function": {"name": "get_tasks_today", "arguments": "{}"},
+            }
             return httpx.Response(200, json={"choices": [{"message": {"tool_calls": [call]}}]})
 
-        async with _agent(cascade_settings, mock_bridge, generate=generate, groq_handler=groq_handler) as (
-            agent, _
-        ):
+        async with _agent(
+            cascade_settings, mock_bridge, generate=generate, groq_handler=groq_handler
+        ) as (agent, _):
             assert await agent.process_turn("¿Qué tengo pendiente?") == "Tienes Álgebra y Física."
 
         (contents,) = sent
@@ -588,13 +671,12 @@ class TestGeminiThoughtSignatures:
         texts = [part.text for part in contents[0].parts]
         assert texts[0] == "¿Qué tengo pendiente?"
         assert "get_tasks_today" in texts[1] and "Álgebra y Física" in texts[1]
-        assert _function_parts(contents) == []  # nothing for Gemini 3 to validate
+        assert _function_parts(contents) == []
 
     @pytest.mark.asyncio
     async def test_signed_calls_are_not_replayed_to_a_different_gemini_model(
         self, sample_settings: Settings, mock_bridge: MagicMock
     ) -> None:
-        """The 400 INVALID_ARGUMENT seen live: model A signs a call, A fails, B takes over."""
         sample_settings.llm_cascade = ["google:gemini-3.8-flash", "google:gemini-3.5-flash-lite"]
         mock_bridge.call_tool.return_value = "Álgebra"
         signed = MagicMock()
@@ -623,7 +705,7 @@ class TestGeminiThoughtSignatures:
                 raise _server_error(503)
             return make_gemini_response(text="Tienes Álgebra.")
 
-        with patch("troko_agent.agent.asyncio.sleep", new_callable=AsyncMock):
+        with patch("troko_agent.llm.cascade.asyncio.sleep", new_callable=AsyncMock):
             async with _agent(sample_settings, mock_bridge, generate=generate) as (agent, _):
                 assert await agent.process_turn("¿Qué tengo?") == "Tienes Álgebra."
 
@@ -662,21 +744,24 @@ class TestGeminiThoughtSignatures:
                 raise _api_error(429, f"{GENERIC_QUOTA} Please retry in 46s")
             return make_gemini_response(text="Listo.")
 
-        async with _agent(sample_settings, mock_bridge, generate=generate, clock=clock) as (agent, _):
-            await agent.process_turn("¿Qué tengo?")  # turn 1: 3.8 calls a tool
+        async with _agent(sample_settings, mock_bridge, generate=generate, clock=clock) as (
+            agent,
+            _,
+        ):
+            await agent.process_turn("¿Qué tengo?")
             seen.clear()
-            await agent.process_turn("Gracias")  # 3.8 is rate limited -> lite takes over
+            await agent.process_turn("Gracias")
 
             lite_contents = next(c for m, c in seen if m == "gemini-3.5-flash-lite")
-            assert _function_parts(lite_contents) == []  # turn 1 arrives as text
+            assert _function_parts(lite_contents) == []
             assert "get_tasks_today" in lite_contents[0].parts[1].text
 
-            clock.now += 120  # 3.8 is back: it can replay its own signed call
+            clock.now += 120
             seen.clear()
             queue["gemini-3.8-flash"].append(make_gemini_response(text="De nada."))
             await agent.process_turn("Otra")
             own = next(c for m, c in seen if m == "gemini-3.8-flash")
-            assert len(_function_parts(own)) == 2  # function_call (signed) + function_response
+            assert len(_function_parts(own)) == 2
 
 
 class TestToolResultBudget:
@@ -684,7 +769,6 @@ class TestToolResultBudget:
     async def test_huge_tool_results_are_clipped_before_entering_the_history(
         self, sample_settings: Settings, mock_bridge: MagicMock
     ) -> None:
-        """Seen live: a 16,500-token vault search got HTTP 413 from Groq's free tier."""
         sample_settings.llm_cascade = ["google:gemini-3.8-flash"]
         mock_bridge.call_tool.return_value = "x" * 20_000
         generate = [
@@ -693,12 +777,13 @@ class TestToolResultBudget:
         ]
         async with _agent(sample_settings, mock_bridge, generate=generate) as (agent, _):
             assert await agent.process_turn("Busca todo") == "Encontré muchas notas."
-            (tool_msg,) = [m for m in agent._history if m["role"] == "tool"]
+            (tool_msg,) = [m for m in agent.history.messages if m.role == "tool"]
 
         limit = sample_settings.max_tool_result_chars
-        assert tool_msg["content"].startswith("x" * limit)
-        assert len(tool_msg["content"]) < limit + 200
-        assert f"recortado: {20_000 - limit} caracteres omitidos" in tool_msg["content"]
+        assert tool_msg.content is not None
+        assert tool_msg.content.startswith("x" * limit)
+        assert len(tool_msg.content) < limit + 200
+        assert f"recortado: {20_000 - limit} caracteres omitidos" in tool_msg.content
 
     def test_short_results_are_untouched_and_zero_disables_the_cap(
         self, sample_settings: Settings, mock_bridge: MagicMock
@@ -719,12 +804,14 @@ class TestHistoryIntegrity:
         self, sample_settings: Settings, mock_bridge: MagicMock
     ) -> None:
         sample_settings.llm_cascade = ["google:gemini-3.8-flash"]
-        first = MagicMock()  # a real Content, as the SDK returns it
+        first = MagicMock()
         first.candidates = [
             MagicMock(
                 content=types.Content(
                     role="model",
-                    parts=[types.Part(function_call=types.FunctionCall(name="get_tasks_today", args={}))],
+                    parts=[
+                        types.Part(function_call=types.FunctionCall(name="get_tasks_today", args={}))
+                    ],
                 )
             )
         ]
@@ -735,38 +822,38 @@ class TestHistoryIntegrity:
         ]
         async with _agent(sample_settings, mock_bridge, generate=generate) as (agent, client):
             assert "no están disponibles" in await agent.process_turn("¿Qué tengo?")
-            assert [m["role"] for m in agent._history] == ["user", "assistant", "tool", "assistant"]
-            mock_bridge.call_tool.assert_awaited_once()  # the tool result is not lost
+            assert [m.role for m in agent.history.messages] == [
+                "user",
+                "assistant",
+                "tool",
+                "assistant",
+            ]
+            mock_bridge.call_tool.assert_awaited_once()
 
-            agent._cooldown_until.clear()
+            agent._cascade.clear_cooldowns()
             assert await agent.process_turn("¿Sigues?") == "Ya estoy de vuelta."
 
         sent = client.models.generate_content.call_args_list[2].kwargs["contents"]
         assert [c.role for c in sent] == ["user", "model", "user", "model", "user"]
 
-    def test_window_keeps_a_long_current_turn_whole(
-        self, sample_settings: Settings, mock_bridge: MagicMock
-    ) -> None:
-        sample_settings.max_history_messages = 3
-        agent = TrokoAgent(sample_settings, mock_bridge)
-        call = lambda i: {"role": "assistant", "content": None, "tool_calls": [{"id": i, "name": "t", "args": {}}]}  # noqa: E731
-        tool = lambda i: {"role": "tool", "tool_call_id": i, "name": "t", "content": "ok"}  # noqa: E731
-        agent._history = [
-            {"role": "user", "content": "viejo"},
-            {"role": "assistant", "content": "r"},
-            {"role": "user", "content": "actual"},
-            call("a"), tool("a"), call("b"), tool("b"),  # 5 messages > limit of 3
-        ]
-        window = agent._windowed_history()
+    def test_window_keeps_a_long_current_turn_whole(self) -> None:
+        h = CanonicalHistory()
+        h.add_user("viejo")
+        h.add_assistant_text("r")
+        h.add_user("actual")
+        h.add_assistant_tool_calls([ToolCallPart(id="a", name="t")])
+        h.add_tool_result("a", "t", "ok")
+        h.add_assistant_tool_calls([ToolCallPart(id="b", name="t")])
+        h.add_tool_result("b", "t", "ok")
 
-        assert window[0] == {"role": "user", "content": "actual"}
-        assert len(window) == 5  # better over the limit than an orphaned tool result
+        window = h.windowed(3)
+        assert window[0].role == "user"
+        assert window[0].content == "actual"
+        assert len(window) == 5
 
 
 class TestOpenAiToolSchemas:
-    def test_gemini_schema_becomes_valid_json_schema_for_groq(
-        self, sample_settings: Settings, mock_bridge: MagicMock
-    ) -> None:
+    def test_gemini_schema_becomes_valid_json_schema_for_groq(self) -> None:
         schema = types.Schema(
             type=types.Type.OBJECT,
             properties={
@@ -775,15 +862,14 @@ class TestOpenAiToolSchemas:
             },
             required=["subject"],
         )
-        agent = TrokoAgent(sample_settings, mock_bridge)
-        agent._tools = [
+        tools = [
             types.Tool(
                 function_declarations=[
                     types.FunctionDeclaration(name="save", description="d", parameters=schema)
                 ]
             )
         ]
-        (tool,) = agent._build_openai_tools()
+        (tool,) = _gemini_tools_to_openai(tools)
         params = tool["function"]["parameters"]
 
         assert tool["type"] == "function"

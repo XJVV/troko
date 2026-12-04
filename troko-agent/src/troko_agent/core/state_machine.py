@@ -111,7 +111,10 @@ def _matches_vocab(token: str, vocab: frozenset[str], *, allow_fuzzy: bool = Tru
         if token_ph == _phonetic_es(target):
             return True
         max_dist = 2 if len(target) >= 7 and len(token) >= 6 else 1
-        if abs(len(token) - len(target)) <= max_dist and _damerau_levenshtein(token, target) <= max_dist:
+        if (
+            abs(len(token) - len(target)) <= max_dist
+            and _damerau_levenshtein(token, target) <= max_dist
+        ):
             return True
     return False
 

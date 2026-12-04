@@ -20,9 +20,10 @@ from troko_agent.core.state_machine import (
     ConfirmationDecision,
     PendingAction,
     PendingToolCall,
+    _fold,
     classify_confirmation,
 )
-from troko_agent.llm.canonical_history import CanonicalHistory
+from troko_agent.llm.canonical_history import CanonicalHistory, ToolCallPart
 from troko_agent.llm.cascade import LLMCascade, ProviderCallError
 
 if TYPE_CHECKING:
@@ -85,8 +86,9 @@ def _summarize_tool_results(results: list[tuple[PendingToolCall, str]]) -> str:
             )
         elif call.name == "undo_organize" and data:
             restored = int(data.get("restored", 0))
+            suffix = "s" if restored != 1 else ""
             ok_messages.append(
-                f"Deshice la organización y restauré {restored} archivo{'s' if restored != 1 else ''}."
+                f"Deshice la organización y restauré {restored} archivo{suffix}."
             )
         elif call.name == "undo_file_action" and data and data.get("restored"):
             ok_messages.append(f"Acción deshecha: restauré {data['restored']}.")
@@ -133,7 +135,10 @@ class TrokoAgent:
     ) -> None:
         self._settings = settings
         self._bridge = registry
-        self._bus = event_bus or getattr(registry, "_bus", None) or EventBus()
+        registry_bus = getattr(registry, "_bus", None)
+        self._bus = event_bus or (
+            registry_bus if isinstance(registry_bus, EventBus) else EventBus()
+        )
         self._state_machine = state_machine or AgentStateMachine(self._bus, clock=clock)
         self._cascade = cascade or LLMCascade(settings, clock=clock)
         self._clock = clock
@@ -249,7 +254,6 @@ class TrokoAgent:
 
             # UNCLEAR while AWAITING_CONFIRMATION:
             words = cleaned.split()
-            lower_cleaned = cleaned.casefold()
             if len(words) <= 3 and "?" not in cleaned:
                 # Ambiguous short noise/utterance: stay in AWAITING_CONFIRMATION without LLM.
                 prompt = "¿Confirmas o cancelas la acción pendiente?"
@@ -263,7 +267,7 @@ class TrokoAgent:
             assert held is not None
             await self._state_machine.record_decision(held.action_id, "reject", "voice")
             await self._discard_held_drafts(held)
-            if _CONFIRMATORY_WORDS_FOR_MODIFIER.search(lower_cleaned):
+            if _CONFIRMATORY_WORDS_FOR_MODIFIER.search(_fold(cleaned)):
                 msg = "Cancelé la acción anterior. Dime de nuevo exactamente qué quieres hacer."
                 await self._state_machine.transition(AgentState.IDLE)
                 await self._bus.publish(
@@ -300,8 +304,7 @@ class TrokoAgent:
         self._history.add_user("Confirmado por el usuario.")
         self._history.add_assistant_tool_calls(
             [
-                # Imported lazily via CanonicalHistory methods; build ToolCallPart here.
-                self._to_tool_call_part(call)
+                ToolCallPart(id=call.id, name=call.name, arguments=dict(call.args))
                 for call in held.calls
             ],
             provider_model=None,
@@ -324,12 +327,6 @@ class TrokoAgent:
             AssistantTextEvent(text=summary, model_used="deterministic", latency_ms=latency_ms)
         )
         return summary
-
-    @staticmethod
-    def _to_tool_call_part(call: PendingToolCall) -> Any:
-        from troko_agent.llm.canonical_history import ToolCallPart
-
-        return ToolCallPart(id=call.id, name=call.name, arguments=dict(call.args))
 
     # ── LLM multi-step turn execution ───────────────────────────────────
 

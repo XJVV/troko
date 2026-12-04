@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 from google.genai import types
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from troko_agent.core.events import EventBus, ToolEvent
 
