@@ -10,7 +10,6 @@ import respx
 from pydantic import ValidationError
 
 from mcp_vitaos.config import Settings
-from mcp_vitaos.models.common import VitaOSToolError
 from mcp_vitaos.models.study import (
     ConfirmStudyRecordInput,
     DiscardStudyRecordInput,
@@ -160,14 +159,26 @@ Leyes de Newton
 async def test_confirm_study_record_fails_if_staged_file_missing(
     mock_client: tuple[ObsidianClient, respx.MockRouter],
     sample_settings: Settings,
+    staging_dir: Path,
 ) -> None:
     client, _ = mock_client
+    records_dir = staging_dir / "study_records"
+    records_dir.mkdir(parents=True, exist_ok=True)
+    missing_inside = records_dir / "missing.md"
 
-    inp = ConfirmStudyRecordInput(staging_path="/nonexistent/path/record.md")
-    with pytest.raises(VitaOSToolError) as exc_info:
-        await confirm_study_record(inp, sample_settings, client)
+    with pytest.raises(ValueError, match="outside the authorized"):
+        await confirm_study_record(
+            ConfirmStudyRecordInput(staging_path="/nonexistent/path/record.md"),
+            sample_settings,
+            client,
+        )
 
-    assert "Staged file not found" in exc_info.value.detail
+    with pytest.raises(ValueError, match="staged file not found"):
+        await confirm_study_record(
+            ConfirmStudyRecordInput(staging_path=str(missing_inside)),
+            sample_settings,
+            client,
+        )
 
 
 def test_study_record_input_validation() -> None:
@@ -207,13 +218,18 @@ def test_study_record_input_validation() -> None:
 
 
 @pytest.mark.asyncio
-async def test_discard_study_record_success(tmp_path: Path) -> None:
-    staged_file = tmp_path / "Record - Discard Test.md"
+async def test_discard_study_record_success(
+    sample_settings: Settings,
+    staging_dir: Path,
+) -> None:
+    records_dir = staging_dir / "study_records"
+    records_dir.mkdir(parents=True, exist_ok=True)
+    staged_file = records_dir / "Record - Discard Test.md"
     staged_file.write_text("temporary draft", encoding="utf-8")
     assert staged_file.exists()
 
     inp = DiscardStudyRecordInput(staging_path=str(staged_file))
-    result = await discard_study_record(inp)
+    result = await discard_study_record(inp, sample_settings)
 
     assert result.status == "discarded"
     assert result.staging_path == str(staged_file.resolve())
@@ -221,11 +237,25 @@ async def test_discard_study_record_success(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_discard_study_record_fails_if_staged_file_missing() -> None:
-    inp = DiscardStudyRecordInput(staging_path="/nonexistent/draft.md")
-    with pytest.raises(VitaOSToolError) as exc_info:
-        await discard_study_record(inp)
-    assert "Staged file not found" in exc_info.value.detail
+async def test_discard_study_record_fails_if_staged_file_missing(
+    sample_settings: Settings,
+    staging_dir: Path,
+) -> None:
+    records_dir = staging_dir / "study_records"
+    records_dir.mkdir(parents=True, exist_ok=True)
+    missing_inside = records_dir / "missing.md"
+
+    with pytest.raises(ValueError, match="outside the authorized"):
+        await discard_study_record(
+            DiscardStudyRecordInput(staging_path="/nonexistent/draft.md"),
+            sample_settings,
+        )
+
+    with pytest.raises(ValueError, match="staged file not found"):
+        await discard_study_record(
+            DiscardStudyRecordInput(staging_path=str(missing_inside)),
+            sample_settings,
+        )
 
 
 def test_cleanup_stale_records(tmp_path: Path) -> None:

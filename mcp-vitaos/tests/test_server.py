@@ -55,14 +55,27 @@ async def test_server_capture_inbox(
 
 
 @pytest.mark.asyncio
-async def test_server_discard_study_record(tmp_path: Path) -> None:
-    draft_file = tmp_path / "Record - Test.md"
+async def test_server_discard_study_record(
+    monkeypatch: pytest.MonkeyPatch,
+    sample_settings: Settings,
+    staging_dir: Path,
+) -> None:
+    monkeypatch.setattr("mcp_vitaos.server.get_settings", lambda: sample_settings)
+    records_dir = staging_dir / "study_records"
+    records_dir.mkdir(parents=True, exist_ok=True)
+    draft_file = records_dir / "Record - Test.md"
     draft_file.write_text("dummy draft content", encoding="utf-8")
     assert draft_file.exists()
 
     result_json = await discard_study_record(staging_path=str(draft_file))
     assert '"status": "discarded"' in result_json
     assert not draft_file.exists()
+
+    outside = sample_settings.vault_root / "outside.md"
+    outside.write_text("keep me", encoding="utf-8")
+    err_json = json.loads(await discard_study_record(staging_path=str(outside)))
+    assert err_json["ok"] is False
+    assert outside.read_text(encoding="utf-8") == "keep me"
 
 
 @pytest.mark.asyncio

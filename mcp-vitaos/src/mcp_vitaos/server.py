@@ -88,13 +88,15 @@ async def _run_tool(call: Callable[[], Awaitable[BaseModel]]) -> str:
             },
             ensure_ascii=False,
         )
-    except VitaOSToolError as exc:
+    except (VitaOSToolError, ValueError) as exc:
+        tool_name = exc.tool_name if isinstance(exc, VitaOSToolError) else "validation"
+        detail = exc.detail if isinstance(exc, VitaOSToolError) else str(exc)
         return json.dumps(
             {
                 "ok": False,
                 "error_code": "tool_error",
-                "tool": exc.tool_name,
-                "error": exc.detail,
+                "tool": tool_name,
+                "error": detail,
             },
             ensure_ascii=False,
         )
@@ -226,8 +228,9 @@ async def confirm_study_record(staging_path: str) -> str:
 @mcp.tool()
 async def discard_study_record(staging_path: str) -> str:
     """Discard and delete a staged draft study record."""
+    settings = get_settings()
     inp = DiscardStudyRecordInput(staging_path=staging_path)
-    return await _run_tool(lambda: domain_discard_study_record(inp))
+    return await _run_tool(lambda: domain_discard_study_record(inp, settings))
 
 
 if __name__ == "__main__":
