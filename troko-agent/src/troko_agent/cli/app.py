@@ -114,9 +114,10 @@ async def run(
         if gateway is not None:
             try:
                 await gateway.start()
+                scheme = "wss" if settings.ws_tls_certfile and settings.ws_tls_keyfile else "ws"
                 print(
                     f"    ✓ Gateway WebSocket escuchando en "
-                    f"ws://{settings.ws_host}:{gateway.port}"
+                    f"{scheme}://{settings.ws_host}:{gateway.port}"
                 )
             except OSError as exc:
                 if serve_mode:
