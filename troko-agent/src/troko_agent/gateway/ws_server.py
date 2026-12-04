@@ -305,7 +305,7 @@ class GatewayServer:
                 if msg.role == "hardware"
                 else self._settings.ws_gui_token
             )
-            if expected_token is None or not hmac.compare_digest(msg.token, expected_token):
+            if expected_token is None or not hmac.compare_digest(msg.token.encode("utf-8"), expected_token.encode("utf-8")):
                 await client.conn.close(code=4403, reason="Invalid credentials")
                 return
         elif isinstance(msg, HelloMessage):
