@@ -34,8 +34,8 @@ from websockets.exceptions import ConnectionClosed
 
 from tests.conftest import make_gemini_response
 
-GUI_TEST_TOKEN = GUI_TEST_TOKEN
-HARDWARE_TEST_TOKEN = HARDWARE_TEST_TOKEN
+GUI_TEST_TOKEN = "gui-test-token-gui-0123456789abcdef0123456789abcdef"
+HARDWARE_TEST_TOKEN = "hardware-test-token-esp32-0123456789abcdef0123456789abcdef"
 
 
 class TestBinaryAudioProtocol:
