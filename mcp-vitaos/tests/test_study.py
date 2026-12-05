@@ -308,3 +308,35 @@ async def test_save_study_record_triggers_cleanup(
     draft = await save_study_record(inp, sample_settings, client)
     assert Path(draft.staging_path).exists()
     assert not old_file.exists()
+
+
+
+@pytest.mark.asyncio
+async def test_save_study_record_never_overwrites_an_existing_same_day_draft(
+    mock_client: tuple[ObsidianClient, respx.MockRouter],
+    sample_settings: Settings,
+    staging_dir: Path,
+) -> None:
+    client, respx_mock = mock_client
+    quoted_config = quote("00 System/VitaOS Config.md", safe="/")
+    respx_mock.get(f"/vault/{quoted_config}").mock(
+        return_value=httpx.Response(200, text="---\ncurrent_period: C1\n---\n")
+    )
+    inp = StudyRecordInput(
+        subject="Algebra superior",
+        hours=1.0,
+        difficulty=5,
+        performance=90,
+        activity="Primer borrador",
+    )
+
+    first = await save_study_record(inp, sample_settings, client)
+    second = await save_study_record(
+        inp.model_copy(update={"activity": "Segundo borrador"}), sample_settings, client
+    )
+
+    assert first.filename != second.filename
+    first_content = Path(first.staging_path).read_text(encoding="utf-8")
+    second_content = Path(second.staging_path).read_text(encoding="utf-8")
+    assert "Primer borrador" in first_content
+    assert "Segundo borrador" in second_content
