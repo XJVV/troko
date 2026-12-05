@@ -15,6 +15,12 @@ class ConfigError(ValueError):
     """Invalid or unreadable Troko configuration (message is shown to the user)."""
 
 
+def _default_agent_db_path() -> Path:
+    """Return the XDG-compliant location for Troko's private local state database."""
+    state_home = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
+    return state_home / "troko" / "agent.sqlite3"
+
+
 # Ordered for low latency and high reliability at $0 cost, avoiding saturated
 # preview models that stall turns with 503/504 timeouts.
 DEFAULT_LLM_CASCADE: tuple[str, ...] = (
@@ -116,6 +122,8 @@ class Settings(BaseSettings):
     # --- LLM Cascade & Conversation Window ------------------------------
     llm_cascade: list[str] = Field(default_factory=lambda: list(DEFAULT_LLM_CASCADE))
     max_history_messages: int = 8
+    max_persisted_history_messages: int = Field(default=500, ge=20, le=5000)
+    agent_db_path: Path = Field(default_factory=_default_agent_db_path)
     max_tool_result_chars: int = 3500
     max_tool_iterations: int = 12
 
