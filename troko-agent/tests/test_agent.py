@@ -76,6 +76,34 @@ class TestLifecycle:
         assert "Troko" in request["config"].system_instruction
 
     @pytest.mark.asyncio
+    async def test_initialize_restores_history_but_discards_pending_approval(
+        self, sample_settings, mock_bridge
+    ) -> None:
+        first = TrokoAgent(sample_settings, mock_bridge, event_bus=EventBus())
+        with patch("troko_agent.llm.cascade.genai.Client"):
+            await first.initialize()
+
+        first.history.add_user("Conserva este mensaje")
+        first.state_machine.add_pending_call(
+            PendingToolCall(id="call-1", name="trash_file", args={"path": "/tmp/demo"})
+        )
+        await first.shutdown()
+
+        second_bridge = AsyncMock()
+        second_bridge.connect = AsyncMock(return_value=[])
+        second_bridge.close = AsyncMock()
+        second = TrokoAgent(sample_settings, second_bridge, event_bus=EventBus())
+        with patch("troko_agent.llm.cascade.genai.Client"):
+            await second.initialize()
+
+        assert [message.content for message in second.history.messages] == [
+            "Conserva este mensaje"
+        ]
+        assert second.state_machine.has_pending is False
+        assert second.state is AgentState.IDLE
+        await second.shutdown()
+
+    @pytest.mark.asyncio
     async def test_shutdown_closes_bridge(self, agent, mock_bridge) -> None:
         await agent.shutdown()
         mock_bridge.close.assert_awaited_once()
