@@ -3,8 +3,15 @@ import pytest
 import respx
 
 from mcp_vitaos.models.common import ObsidianAPIError
-from mcp_vitaos.obsidian_client import ObsidianClient
+from mcp_vitaos.obsidian_client import ObsidianClient, _tls_verify_for_url
 
+
+def test_tls_verification_is_disabled_only_for_loopback_plugin_certificate() -> None:
+    assert _tls_verify_for_url("https://127.0.0.1:27124") is False
+    assert _tls_verify_for_url("https://localhost:27124") is False
+    assert _tls_verify_for_url("https://obsidian.example.com:27124") is True
+    with pytest.raises(ValueError, match="HTTPS URL"):
+        _tls_verify_for_url("http://obsidian.example.com:27124")
 
 @pytest.mark.asyncio
 async def test_get_status_success(
