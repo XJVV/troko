@@ -168,7 +168,13 @@ class GatewayServer:
         interval = self._settings.ws_heartbeat_interval
         if interval > 0:
             self._heartbeat_task = asyncio.create_task(self._heartbeat_loop(interval))
-        logger.info("WebSocket Gateway listening on %s://%s:%d", "wss" if tls_context else "ws", self._settings.ws_host, self.port)
+        scheme = "wss" if tls_context else "ws"
+        logger.info(
+            "WebSocket Gateway listening on %s://%s:%d",
+            scheme,
+            self._settings.ws_host,
+            self.port,
+        )
 
     async def stop(self) -> None:
         """Stop heartbeat, active turns/TTS streams, EventBus subscription, and server."""
