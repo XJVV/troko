@@ -222,7 +222,7 @@ async def save_study_record(
     """Create a draft study record in staging area requiring explicit user confirmation."""
     clean_subject = _validate_path_segment(input.subject, "subject")
     current_period = _validate_path_segment(await get_current_period(client), "period")
-    study_program = _validate_path_segment("Ingeniería en Sistemas Computacionales", "study")
+    study_program = _validate_path_segment(settings.study_program, "study")
     today = date.today().isoformat()
 
     frontmatter = {
