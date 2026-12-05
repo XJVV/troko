@@ -28,7 +28,7 @@ from troko_agent.gateway.protocol import (
     should_deliver_to_role,
     unpack_audio_frame,
 )
-from troko_agent.gateway.ws_server import GatewayServer, _build_tls_context
+from troko_agent.gateway.ws_server import ConnectedClient, GatewayServer, _build_tls_context
 from websockets.asyncio.client import connect as ws_connect
 from websockets.exceptions import ConnectionClosed
 
@@ -133,6 +133,27 @@ async def _recv_until(ws, predicate, *, timeout: float = 3.0) -> list:
             return received
     raise TimeoutError(f"Did not satisfy predicate; received={received!r}")
 
+
+class TestGatewayAudioLimits:
+    @pytest.mark.asyncio
+    async def test_oversized_audio_utterance_closes_client_and_clears_buffer(
+        self, ws_agent: TrokoAgent, sample_settings
+    ) -> None:
+        sample_settings.max_record_seconds = 1
+        gw = GatewayServer(ws_agent, sample_settings)
+        conn = AsyncMock()
+        client = ConnectedClient(conn=conn, registered=True)
+        oversized_pcm = bytes(16_000 * 2 + 2)
+
+        await gw._handle_binary(
+            client,
+            pack_audio_frame(STREAM_MIC_IN, FLAG_BOS, 0, oversized_pcm),
+        )
+
+        conn.close.assert_awaited_once_with(
+            code=4409, reason="Audio utterance exceeds the configured limit"
+        )
+        assert client.rx_pcm_buffer == bytearray()
 
 class TestGatewayTLS:
     @pytest.mark.asyncio
