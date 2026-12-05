@@ -124,3 +124,18 @@ def test_restart_invalidates_an_unanswered_confirmation_prompt() -> None:
     history.recover_after_restart()
 
     assert "ya no está activa" in (history.messages[-1].content or "")
+
+
+
+def test_database_is_exclusive_to_one_running_agent_process(tmp_path) -> None:
+    database = tmp_path / "agent.sqlite3"
+    first = SQLiteAgentStore(database)
+    second = SQLiteAgentStore(database)
+    first.open()
+
+    with pytest.raises(PersistenceError, match="already using"):
+        second.open()
+
+    first.close()
+    second.open()
+    second.close()
