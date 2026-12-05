@@ -1,12 +1,13 @@
 from ipaddress import ip_address
+from pathlib import PurePosixPath
 from types import TracebackType
 from typing import Any
-from pathlib import PurePosixPath
 from urllib.parse import quote, urlsplit
 
 import httpx
 
 from mcp_vitaos.models.common import ObsidianAPIError
+
 
 def _tls_verify_for_url(base_url: str) -> bool:
     """Allow the plugin's self-signed certificate only on loopback; verify remote TLS."""
@@ -19,7 +20,6 @@ def _tls_verify_for_url(base_url: str) -> bool:
     except ValueError:
         loopback = host == "localhost"
     return not loopback
-
 
 
 class ObsidianClient:
