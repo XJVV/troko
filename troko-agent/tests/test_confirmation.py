@@ -392,3 +392,23 @@ class TestDeterministicResolution:
 
         assert "Ejecutando acción confirmada" in caplog.text
         assert json.dumps({"path": "~/a.txt"}) in caplog.text
+
+
+
+@pytest.mark.asyncio
+async def test_missing_or_stale_action_id_cannot_approve_pending_action(agent, bridge) -> None:
+    resolver = TestDeterministicResolution()
+    await resolver.hold(agent)
+    action_id = agent.state_machine.pending.action_id
+
+    missing = await agent.resolve_confirmation("", "approve")
+    stale = await agent.resolve_confirmation("act_stale", "approve")
+
+    assert "ya no está activa" in missing
+    assert "ya no está activa" in stale
+    bridge.call_tool.assert_not_awaited()
+    assert agent.state_machine.pending.action_id == action_id
+    assert agent.state == AgentState.AWAITING_CONFIRMATION
+
+    await agent.resolve_confirmation(action_id, "approve")
+    bridge.call_tool.assert_awaited_once_with("trash_file", {"path": "~/a.txt"})
