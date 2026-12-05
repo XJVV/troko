@@ -1,7 +1,9 @@
 from pathlib import Path
 from typing import Any
 
+from mcp_vitaos.models.common import VitaOSToolError
 from mcp_vitaos.models.search import SearchInput, SearchMatch, SearchResult
+from mcp_vitaos.tools.vault import _normalize_vault_path
 from mcp_vitaos.obsidian_client import ObsidianClient
 
 
@@ -36,7 +38,13 @@ async def search_knowledge(
 
     matches: list[SearchMatch] = []
     for item in raw_results[: input.max_results]:
-        path = str(item.get("filename") or item.get("path") or "")
+        raw_path = str(item.get("filename") or item.get("path") or "")
+        try:
+            path = _normalize_vault_path(raw_path)
+        except VitaOSToolError:
+            continue
+        if not path:
+            continue
         score = float(item.get("score", 0.0))
         excerpt = _extract_excerpt(item)
 
