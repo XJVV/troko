@@ -279,7 +279,7 @@ class TestRecordTurn:
 
         stream_mock = MagicMock()
         stream_mock.read.return_value = (silent, False)
-        mock_input_stream.return_value.__enter__.return_value = stream_mock
+        mock_input_stream.return_value.InputStream.return_value.__enter__.return_value = stream_mock
         mock_time.side_effect = [100.0, 100.5, 102.5]
 
         pipeline = AudioPipeline(settings)
