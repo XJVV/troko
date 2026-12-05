@@ -167,6 +167,7 @@ class Settings(BaseSettings):
 
     # --- MCP servers ----------------------------------------------------
     mcp_servers_file: Path = Path("servers.json")
+    mcp_tool_catalog_file: Path = Path("tool_catalog.json")
 
     # --- MCP VitaOS server (fallback when servers.json is absent) --------
     mcp_server_venv: Path = Path("../mcp-vitaos/.venv/bin/python")

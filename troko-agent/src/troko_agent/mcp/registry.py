@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -9,6 +10,7 @@ import re
 import unicodedata
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from google.genai import types
@@ -136,10 +138,23 @@ class ToolRegistry:
         self._settings = settings
         self._bus = event_bus or EventBus()
         self._servers = settings.load_mcp_servers()
-        self._connections: list[_Connection] = []
-        self._routes: dict[str, tuple[_Connection, str]] = {}
+
+        catalog_path = settings.mcp_tool_catalog_file
+        if catalog_path.is_absolute():
+            self._catalog_path = catalog_path
+        else:
+            base = Path(os.path.abspath(settings.mcp_servers_file)).parent
+            self._catalog_path = base / catalog_path
+
+        enabled_servers = {server.name: server for server in self._servers if server.enabled}
+        self._server_configs: dict[str, MCPServerConfig] = enabled_servers
+        self._catalog_servers: dict[str, dict[str, Any]] = {}
+
+        self._connections: dict[str, _Connection] = {}
+        self._routes: dict[str, tuple[str, str]] = {}
         self._specs: dict[str, ToolSpec] = {}
         self._confirm: set[str] = set()
+        self._locks: dict[str, asyncio.Lock] = {name: asyncio.Lock() for name in enabled_servers}
         self.failed_servers: dict[str, str] = {}
 
     @property
@@ -199,29 +214,47 @@ class ToolRegistry:
     # ── lifecycle ───────────────────────────────────────────────────────
 
     async def connect(self) -> list[types.Tool]:
-        """Launch enabled MCP servers, discover all tools, and return Google declarations."""
+        """Load and validate static catalog specs without starting MCP servers."""
         if self._connections:
             await self.close()
+
+        self._routes.clear()
+        self._specs.clear()
+        self._confirm.clear()
+        self._catalog_servers.clear()
         self.failed_servers = {}
-        enabled = [server for server in self._servers if server.enabled]
 
-        for cfg in enabled:
-            try:
-                conn = await self._open(cfg)
-            except Exception as exc:  # noqa: BLE001
-                self.failed_servers[cfg.name] = _describe(exc)
-                logger.warning(
-                    "MCP server %r failed to start: %s", cfg.name, self.failed_servers[cfg.name]
-                )
-                continue
-            self._connections.append(conn)
-            self._register(conn)
+        if not self._catalog_path.is_file():
+            raise RuntimeError(f"No existe el catálogo MCP requerido: {self._catalog_path}")
 
-        if enabled and not self._connections:
-            details = "; ".join(f"{name}: {err}" for name, err in self.failed_servers.items())
-            raise RuntimeError(f"No se pudo iniciar ningún servidor MCP ({details})")
-
+        self._catalog_servers = self._load_catalog()
+        self._register_catalog()
         return self.to_google_tools()
+
+    async def _ensure_connected(self, server_name: str) -> _Connection:
+        """Connect lazily to one server and reuse its session."""
+        conn = self._connections.get(server_name)
+        if conn is not None:
+            return conn
+
+        lock = self._locks[server_name]
+        async with lock:
+            # Another coroutine may have connected while we waited.
+            conn = self._connections.get(server_name)
+            if conn is not None:
+                return conn
+
+            cfg = self._server_configs[server_name]
+            conn = await self._open(cfg)
+            try:
+                self._validate_live_tools(conn, self._catalog_servers[server_name])
+            except BaseException:
+                await conn.stack.aclose()
+                raise
+
+            self._connections[server_name] = conn
+            self.failed_servers.pop(server_name, None)
+            return conn
 
     async def _open(self, cfg: MCPServerConfig) -> _Connection:
         """Start one server subprocess and initialise its MCP session."""
@@ -284,12 +317,160 @@ class ToolRegistry:
                 parameters_schema=normalized_schema,
                 requires_confirmation=destructive,
             )
-            self._routes[exposed] = (conn, original)
+            self._routes[exposed] = (conn.config.name, original)
             self._specs[exposed] = spec
             if destructive:
                 self._confirm.add(exposed)
             registered.append(spec)
         return registered
+
+    def _load_catalog(self) -> dict[str, dict[str, Any]]:
+        """Load and validate the static MCP tool catalog."""
+        try:
+            raw = json.loads(self._catalog_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                f"No se pudo cargar el catálogo MCP {self._catalog_path}: {exc}"
+            ) from exc
+
+        if not isinstance(raw, dict) or raw.get("version") != 1:
+            raise RuntimeError("Versión de catálogo MCP no soportada.")
+        servers = raw.get("servers")
+        if not isinstance(servers, list):
+            raise RuntimeError("El catálogo MCP no contiene una lista de servidores.")
+
+        catalog: dict[str, dict[str, Any]] = {}
+        for server in servers:
+            if not isinstance(server, dict):
+                raise RuntimeError("Entrada de servidor inválida en catálogo MCP.")
+            name, module, tools = server.get("name"), server.get("module"), server.get("tools")
+            if not isinstance(name, str) or not name:
+                raise RuntimeError("Servidor sin nombre en catálogo MCP.")
+            if name in catalog:
+                raise RuntimeError(f"Servidor duplicado en catálogo MCP: {name}")
+            if not isinstance(module, str) or not module:
+                raise RuntimeError(f"Módulo inválido para servidor {name}.")
+            if not isinstance(tools, list):
+                raise RuntimeError(f"Lista de herramientas inválida para {name}.")
+
+            seen_tools: set[str] = set()
+            for tool in tools:
+                if not isinstance(tool, dict):
+                    raise RuntimeError(f"Herramienta inválida en servidor {name}.")
+                tool_name, schema = tool.get("name"), tool.get("input_schema")
+                description, destructive = tool.get("description"), tool.get("destructive_hint")
+                if not isinstance(tool_name, str) or not tool_name:
+                    raise RuntimeError(f"Herramienta sin nombre en {name}.")
+                if tool_name in seen_tools:
+                    raise RuntimeError(f"Herramienta duplicada en {name}: {tool_name}")
+                if not isinstance(schema, dict):
+                    raise RuntimeError(f"Schema inválido para {name}.{tool_name}")
+                if not isinstance(description, str):
+                    raise RuntimeError(f"Descripción inválida para {name}.{tool_name}")
+                if not isinstance(destructive, bool):
+                    raise RuntimeError(f"destructive_hint inválido para {name}.{tool_name}")
+                seen_tools.add(tool_name)
+            catalog[name] = server
+
+        enabled_names = set(self._server_configs.keys())
+        unexpected = catalog.keys() - enabled_names
+        if unexpected:
+            raise RuntimeError(
+                "El catálogo contiene servidores no habilitados o no configurados: "
+                + ", ".join(sorted(unexpected))
+            )
+        missing = enabled_names - catalog.keys()
+        if missing:
+            raise RuntimeError(
+                "Faltan servidores habilitados en el catálogo MCP: " + ", ".join(sorted(missing))
+            )
+        return catalog
+
+    def _register_catalog(self) -> list[ToolSpec]:
+        """Atomically register tool specs from the validated static catalog."""
+        routes: dict[str, tuple[str, str]] = {}
+        specs: dict[str, ToolSpec] = {}
+        confirm: set[str] = set()
+        registered: list[ToolSpec] = []
+
+        for server_name in self._server_configs:
+            catalog_server = self._catalog_servers[server_name]
+
+            for tool in catalog_server["tools"]:
+                original = tool["name"]
+                exposed = (
+                    f"{server_name}__{original}"
+                    if original in routes
+                    else original
+                )
+
+                if exposed in routes:
+                    raise RuntimeError(
+                        f"Colisión de nombre de herramienta: {exposed}"
+                    )
+
+                spec = ToolSpec(
+                    exposed_name=exposed,
+                    original_name=original,
+                    server_name=server_name,
+                    description=tool["description"].strip(),
+                    parameters_schema=self._normalize_object_schema(
+                        tool["input_schema"]
+                    ),
+                    requires_confirmation=tool["destructive_hint"],
+                )
+
+                routes[exposed] = (server_name, original)
+                specs[exposed] = spec
+
+                if spec.requires_confirmation:
+                    confirm.add(exposed)
+
+                registered.append(spec)
+
+        # Publicar el registro únicamente cuando todas las herramientas
+        # hayan sido validadas y construidas sin colisiones.
+        self._routes = routes
+        self._specs = specs
+        self._confirm = confirm
+
+        return registered
+
+    def _validate_live_tools(self, conn: _Connection, catalog_server: dict[str, Any]) -> None:
+        """Atomically verify that a live server's metadata matches the static catalog."""
+        cfg = conn.config
+        if catalog_server["module"] != cfg.module:
+            raise RuntimeError(f"El módulo de {cfg.name} no coincide con el catálogo.")
+        live_tools: dict[str, Any] = {}
+        for tool in conn.tools:
+            name = getattr(tool, "name", None)
+            if not name:
+                raise RuntimeError(f"{cfg.name} publicó una herramienta sin nombre.")
+            if name in live_tools:
+                raise RuntimeError(f"{cfg.name} publicó la herramienta duplicada {name}.")
+            live_tools[name] = tool
+        catalog_tools = {tool["name"]: tool for tool in catalog_server["tools"]}
+        if live_tools.keys() != catalog_tools.keys():
+            missing = catalog_tools.keys() - live_tools.keys()
+            unexpected = live_tools.keys() - catalog_tools.keys()
+            raise RuntimeError(
+                f"Las herramientas de {cfg.name} no coinciden con el catálogo. "
+                f"Faltantes: {sorted(missing)}. Inesperadas: {sorted(unexpected)}. Regenera tool_catalog.json."
+            )
+        for original, live_tool in live_tools.items():
+            cat = catalog_tools[original]
+            desc = getattr(live_tool, "description", None) or ""
+            schema = getattr(live_tool, "input_schema", None)
+            if schema is None:
+                schema = getattr(live_tool, "inputSchema", None)
+            if schema is None:
+                schema = {"type": "object", "properties": {}}
+            if desc != cat["description"]:
+                raise RuntimeError(f"La descripción de {cfg.name}.{original} no coincide con el catálogo.")
+            if schema != cat["input_schema"]:
+                raise RuntimeError(f"El schema de {cfg.name}.{original} no coincide con el catálogo.")
+            if _is_destructive(live_tool) != cat["destructive_hint"]:
+                raise RuntimeError(f"El destructiveHint de {cfg.name}.{original} no coincide con el catálogo.")
 
     def requires_confirmation(self, name: str) -> bool:
         return normalize_tool_name(name) in self._confirm
@@ -299,16 +480,19 @@ class ToolRegistry:
         return spec.server_name if spec else "unknown"
 
     async def close(self) -> None:
-        """Shut down every session and server subprocess, last opened first."""
-        connections, self._connections = self._connections, []
-        self._routes = {}
-        self._specs = {}
-        self._confirm = set()
-        for conn in reversed(connections):
+        """Close active MCP sessions without clearing the static registry."""
+        connections = list(self._connections.values())[::-1]
+        self._connections.clear()
+
+        for conn in connections:
             try:
                 await conn.stack.aclose()
             except Exception as exc:  # noqa: BLE001
-                logger.warning("Error closing MCP server %r: %s", conn.config.name, exc)
+                logger.warning(
+                    "Error closing MCP server %r: %s",
+                    conn.config.name,
+                    exc,
+                )
 
     # ── canonical schema normalization & provider serializers ───────────
 
@@ -542,31 +726,25 @@ class ToolRegistry:
                 )
         return text
 
-    async def execute_tool(self, name: str, arguments: dict[str, Any]) -> ToolExecutionResult:
-        """Invoke an MCP tool, emit ToolEvents on the EventBus, and never raise."""
+    async def execute_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+    ) -> ToolExecutionResult:
+        """Invoke an MCP tool, connecting its server only when needed."""
         normalized_name = normalize_tool_name(name)
-        server_name = self.server_for(normalized_name)
-        if not self._connections:
-            msg = "[ERROR] MCP session not initialised."
-            await self._bus.publish(
-                ToolEvent(tool=normalized_name, server=server_name, status="error", summary=msg)
-            )
-            return ToolExecutionResult(
-                tool=normalized_name, server=server_name, output=msg, is_error=True
-            )
-
         route = self._routes.get(normalized_name)
+
         if route is None:
             msg = f"[ERROR] Unknown tool: {normalized_name}"
             await self._bus.publish(
-                ToolEvent(tool=normalized_name, server=server_name, status="error", summary=msg)
+                ToolEvent(tool=normalized_name, server="unknown", status="error", summary=msg)
             )
             return ToolExecutionResult(
-                tool=normalized_name, server=server_name, output=msg, is_error=True
+                tool=normalized_name, server="unknown", output=msg, is_error=True
             )
 
-        conn, original_name = route
-        server_name = conn.config.name
+        server_name, original_name = route
         await self._bus.publish(
             ToolEvent(
                 tool=normalized_name,
@@ -575,11 +753,46 @@ class ToolRegistry:
                 summary=_summarize_output(json.dumps(arguments, ensure_ascii=False)),
             )
         )
+
         try:
-            result = await conn.session.call_tool(original_name, arguments)
-            texts = [c.text for c in result.content if hasattr(c, "text")]
+            conn = await self._ensure_connected(server_name)
+        except Exception as exc:  # noqa: BLE001
+            self.failed_servers[server_name] = (
+                f"{type(exc).__name__}: {exc}"
+            )
+            out = self._enrich_error(
+                server_name,
+                f"[ERROR] No se pudo conectar con '{server_name}': {exc}",
+            )
+            await self._bus.publish(
+                ToolEvent(
+                    tool=normalized_name,
+                    server=server_name,
+                    status="error",
+                    summary=_summarize_output(out),
+                )
+            )
+            return ToolExecutionResult(
+                tool=normalized_name,
+                server=server_name,
+                output=out,
+                is_error=True,
+            )
+
+        try:
+            result = await conn.session.call_tool(
+                original_name,
+                arguments,
+            )
+
+            texts = [
+                content.text
+                for content in result.content
+                if hasattr(content, "text")
+            ]
             body = "\n".join(texts) if texts else "(sin resultado)"
             is_err = bool(getattr(result, "is_error", False))
+
             if not is_err:
                 try:
                     parsed = json.loads(body)
@@ -587,6 +800,7 @@ class ToolRegistry:
                         is_err = True
                 except ValueError:
                     pass
+
             if getattr(result, "is_error", False):
                 out = self._enrich_error(server_name, body)
                 await self._bus.publish(
@@ -598,8 +812,12 @@ class ToolRegistry:
                     )
                 )
                 return ToolExecutionResult(
-                    tool=normalized_name, server=server_name, output=out, is_error=True
+                    tool=normalized_name,
+                    server=server_name,
+                    output=out,
+                    is_error=True,
                 )
+
             await self._bus.publish(
                 ToolEvent(
                     tool=normalized_name,
@@ -609,11 +827,16 @@ class ToolRegistry:
                 )
             )
             return ToolExecutionResult(
-                tool=normalized_name, server=server_name, output=body, is_error=is_err
+                tool=normalized_name,
+                server=server_name,
+                output=body,
+                is_error=is_err,
             )
+
         except Exception as exc:  # noqa: BLE001
             out = self._enrich_error(
-                server_name, f"[ERROR] Tool '{normalized_name}' failed: {exc}"
+                server_name,
+                f"[ERROR] Tool '{normalized_name}' failed: {exc}",
             )
             await self._bus.publish(
                 ToolEvent(
@@ -624,7 +847,10 @@ class ToolRegistry:
                 )
             )
             return ToolExecutionResult(
-                tool=normalized_name, server=server_name, output=out, is_error=True
+                tool=normalized_name,
+                server=server_name,
+                output=out,
+                is_error=True,
             )
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:

@@ -1,0 +1,553 @@
+{
+  "version": 1,
+  "servers": [
+    {
+      "name": "vitaos",
+      "module": "mcp_vitaos.server",
+      "tools": [
+        {
+          "name": "list_vault",
+          "description": "List folders and notes in the VitaOS vault (empty path = vault root).",
+          "input_schema": {
+            "properties": {
+              "path": {
+                "default": "",
+                "type": "string"
+              },
+              "depth": {
+                "default": 2,
+                "type": "integer"
+              },
+              "max_entries": {
+                "default": 120,
+                "type": "integer"
+              }
+            },
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": false
+        },
+        {
+          "name": "read_note",
+          "description": "Read a Markdown note from VitaOS (resolves names like 'Architecture.md').",
+          "input_schema": {
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "max_chars": {
+                "default": 6000,
+                "type": "integer"
+              },
+              "offset": {
+                "default": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": false
+        },
+        {
+          "name": "capture_inbox",
+          "description": "Capture a new note or idea into 01 Inbox/.",
+          "input_schema": {
+            "properties": {
+              "title": {
+                "type": "string"
+              },
+              "body": {
+                "default": "",
+                "type": "string"
+              },
+              "context": {
+                "default": "",
+                "type": "string"
+              }
+            },
+            "required": [
+              "title"
+            ],
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": false
+        },
+        {
+          "name": "get_tasks_today",
+          "description": "Get pending tasks due today or scheduled on/before today.",
+          "input_schema": {
+            "properties": {},
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": false
+        },
+        {
+          "name": "get_project_status",
+          "description": "Get status, metadata and tasks of a project in 03 Projects/.",
+          "input_schema": {
+            "properties": {
+              "project_name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_name"
+            ],
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": false
+        },
+        {
+          "name": "search_knowledge",
+          "description": "Search notes and references across the VitaOS vault.",
+          "input_schema": {
+            "properties": {
+              "query": {
+                "type": "string"
+              },
+              "max_results": {
+                "default": 10,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "query"
+            ],
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": false
+        },
+        {
+          "name": "start_study_session",
+          "description": "Start a timed study session for a subject.",
+          "input_schema": {
+            "properties": {
+              "subject": {
+                "type": "string"
+              },
+              "duration_minutes": {
+                "default": 25,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "subject"
+            ],
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": false
+        },
+        {
+          "name": "save_study_record",
+          "description": "Save a study record draft to staging for user confirmation.",
+          "input_schema": {
+            "properties": {
+              "subject": {
+                "type": "string"
+              },
+              "hours": {
+                "type": "number"
+              },
+              "difficulty": {
+                "type": "integer"
+              },
+              "performance": {
+                "type": "integer"
+              },
+              "activity": {
+                "default": "",
+                "type": "string"
+              },
+              "result": {
+                "default": "",
+                "type": "string"
+              },
+              "understood": {
+                "default": "",
+                "type": "string"
+              },
+              "not_understood": {
+                "default": "",
+                "type": "string"
+              },
+              "next_step": {
+                "default": "",
+                "type": "string"
+              },
+              "session_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              }
+            },
+            "required": [
+              "subject",
+              "hours",
+              "difficulty",
+              "performance"
+            ],
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": false
+        },
+        {
+          "name": "confirm_study_record",
+          "description": "Confirm a staged study record and move it to 04 Estudios/.",
+          "input_schema": {
+            "properties": {
+              "staging_path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "staging_path"
+            ],
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": true
+        },
+        {
+          "name": "discard_study_record",
+          "description": "Discard and delete a staged draft study record.",
+          "input_schema": {
+            "properties": {
+              "staging_path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "staging_path"
+            ],
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": true
+        }
+      ]
+    },
+    {
+      "name": "pc",
+      "module": "mcp_pc_control.server",
+      "tools": [
+        {
+          "name": "open_target",
+          "description": "Open an app, folder/file in GUI, or URI ('spotify:search:...', 'https://...').",
+          "input_schema": {
+            "properties": {
+              "target": {
+                "type": "string"
+              },
+              "confirmed": {
+                "default": false,
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "target"
+            ],
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": false
+        },
+        {
+          "name": "media_control",
+          "description": "Control playback: play, pause, play_pause, stop, next, previous, status, now_playing.",
+          "input_schema": {
+            "properties": {
+              "action": {
+                "type": "string"
+              },
+              "player": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              }
+            },
+            "required": [
+              "action"
+            ],
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": false
+        },
+        {
+          "name": "system_control",
+          "description": "Control volume or brightness (volume_*/mute/unmute/brightness_*).",
+          "input_schema": {
+            "properties": {
+              "action": {
+                "type": "string"
+              },
+              "value": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              }
+            },
+            "required": [
+              "action"
+            ],
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": false
+        },
+        {
+          "name": "list_dir",
+          "description": "List files/folders in 'path' (depth=1..4 for subfolder trees). Names and metadata only.",
+          "input_schema": {
+            "properties": {
+              "path": {
+                "default": "~",
+                "type": "string"
+              },
+              "depth": {
+                "default": 1,
+                "type": "integer"
+              }
+            },
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": false
+        },
+        {
+          "name": "read_text_file",
+          "description": "Read a .md, .txt, .json, .yaml or source file safely (no binaries).",
+          "input_schema": {
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "max_chars": {
+                "default": 6000,
+                "type": "integer"
+              },
+              "offset": {
+                "default": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": false
+        },
+        {
+          "name": "find_files",
+          "description": "Find files and folders whose name contains every word of query (accent-insensitive).",
+          "input_schema": {
+            "properties": {
+              "query": {
+                "type": "string"
+              },
+              "root": {
+                "default": "~",
+                "type": "string"
+              },
+              "max_results": {
+                "default": 20,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "query"
+            ],
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": false
+        },
+        {
+          "name": "create_directory",
+          "description": "Create a folder (including missing parent folders) inside allowed write roots.",
+          "input_schema": {
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": false
+        },
+        {
+          "name": "move_file",
+          "description": "Move or rename a file/folder (end dst with '/' for a folder). Requires confirmation.",
+          "input_schema": {
+            "properties": {
+              "src": {
+                "type": "string"
+              },
+              "dst": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "src",
+              "dst"
+            ],
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": true
+        },
+        {
+          "name": "trash_file",
+          "description": "Send a file or folder to XDG trash (never deletes permanently). Requires confirmation.",
+          "input_schema": {
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": true
+        },
+        {
+          "name": "undo_file_action",
+          "description": "Undo the last move_file or trash_file action.",
+          "input_schema": {
+            "properties": {
+              "action_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              }
+            },
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": true
+        },
+        {
+          "name": "propose_organize",
+          "description": "Draft a bulk plan by category/date for folders like ~/Descargas. This moves NOTHING.\n\nNot for Obsidian vaults (use list_dir + read_text_file + move_file).\nCall apply_organize right away after this.",
+          "input_schema": {
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "by": {
+                "default": "category",
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": false
+        },
+        {
+          "name": "apply_organize",
+          "description": "Execute a plan from propose_organize (held for confirmation).",
+          "input_schema": {
+            "properties": {
+              "plan_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "plan_id"
+            ],
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": true
+        },
+        {
+          "name": "discard_organize",
+          "description": "Discard a staged plan from propose_organize without moving anything.",
+          "input_schema": {
+            "properties": {
+              "plan_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "plan_id"
+            ],
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": false
+        },
+        {
+          "name": "undo_organize",
+          "description": "Undo the last applied organize plan.",
+          "input_schema": {
+            "properties": {
+              "plan_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              }
+            },
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": true
+        }
+      ]
+    }
+  ]
+}

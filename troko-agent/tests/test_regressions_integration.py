@@ -20,7 +20,7 @@ from tests.conftest import make_gemini_response
 class TestRegression1RealMCPDiscoveryAndMarkdownReading:
     @pytest.mark.asyncio
     async def test_shipped_servers_json_discovers_all_vitaos_and_pc_tools(self) -> None:
-        """Bug #1: Real stdio connection maps all 10 vitaos + 13 pc tools cleanly."""
+        """Bug #1: Real stdio connections validate all 10 VitaOS + 14 PC tools."""
         shipped_servers = Path(__file__).resolve().parents[1] / "servers.json"
         settings = Settings(
             _env_file=None,
@@ -30,6 +30,11 @@ class TestRegression1RealMCPDiscoveryAndMarkdownReading:
         registry = ToolRegistry(settings, event_bus=EventBus())
         google_tools = await registry.connect()
         try:
+            assert registry.failed_servers == {}
+            # Validate both real MCP servers against the static catalog.
+            await registry._ensure_connected("vitaos")
+            await registry._ensure_connected("pc")
+            assert set(registry._connections) == {"vitaos", "pc"}
             assert registry.failed_servers == {}
             assert registry.server_tool_counts == {"vitaos": 10, "pc": 14}
             assert registry.requires_confirmation("confirm_study_record")
@@ -116,7 +121,27 @@ class TestRegression2SemanticVitaOSOrganization:
             ),
             encoding="utf-8",
         )
+        # Build an isolated catalog using the generated PC metadata.
+        source_catalog = Path(__file__).resolve().parents[1] / "tool_catalog.json"
+        source_data = json.loads(source_catalog.read_text(encoding="utf-8"))
+        pc_catalog = next(
+            server
+            for server in source_data["servers"]
+            if server["name"] == "pc"
+        )
+        catalog_file = tmp_path / "tool_catalog.json"
+        catalog_file.write_text(
+            json.dumps(
+                {
+                    "version": source_data["version"],
+                    "servers": [pc_catalog],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
         sample_settings.mcp_servers_file = servers_file
+        sample_settings.mcp_tool_catalog_file = catalog_file
         sample_settings.llm_cascade = ["google:gemini-3.5-flash-lite"]
 
         bus = EventBus()
