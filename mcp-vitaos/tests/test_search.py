@@ -29,6 +29,11 @@ async def test_search_knowledge_maps_results(
             "score": 0.52,
             "excerpt": "Control de riego mediante ESP32 y sensores",
         },
+        {
+            "filename": "00 System/.obsidian/plugins/community-plugins.json",
+            "score": 0.99,
+            "excerpt": "private plugin settings",
+        },
     ]
 
     respx_mock.post("/search/simple/").mock(return_value=httpx.Response(200, json=api_response))
