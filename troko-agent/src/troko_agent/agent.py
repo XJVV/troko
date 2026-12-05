@@ -393,7 +393,17 @@ class TrokoAgent:
         await self._state_machine.transition(AgentState.THINKING)
         self._history.add_user(user_text)
 
-        tools_arg = self._tools_argument()
+        registry_routing = (
+            isinstance(getattr(self._bridge, "specs", None), dict)
+            and bool(getattr(self._bridge, "specs", None))
+            and callable(getattr(self._bridge, "search_tools", None))
+            and callable(getattr(self._bridge, "tool_view", None))
+        )
+        selected_tool_names: set[str] = set()
+        if registry_routing:
+            selected_tool_names.update(s.exposed_name for s in self._bridge.search_tools(user_text, limit=6))
+        else:
+            tools_arg = self._tools_argument()
         max_iters = max(1, self._settings.max_tool_iterations)
         staged_plans: dict[str, str] = {}
         staged_study_paths: list[str] = []
@@ -402,6 +412,8 @@ class TrokoAgent:
 
         try:
             for _ in range(max_iters):
+                if registry_routing:
+                    tools_arg = self._bridge.tool_view(selected_tool_names, include_discovery=True)
                 await self._state_machine.transition(AgentState.THINKING)
                 reply = await self._cascade.generate(
                     self._history, tools=tools_arg, allow_tools=True
@@ -426,7 +438,14 @@ class TrokoAgent:
                             if sp:
                                 handled_study_paths.add(str(sp))
 
-                        if self._bridge.requires_confirmation(tc.name):
+                        if registry_routing and normalize_tool_name(tc.name) == "discover_tools":
+                            q = str(tc.arguments.get("query", "")).strip()
+                            found = self._bridge.search_tools(q, limit=6)
+                            added = [s for s in found if s.exposed_name not in selected_tool_names]
+                            selected_tool_names.update(s.exposed_name for s in added)
+                            tool_result = json.dumps({"query": q, "tools": [{"name": s.exposed_name, "server": s.server_name, "description": s.description[:240]} for s in found], "new_tools_enabled": [s.exposed_name for s in added]}, ensure_ascii=False)
+                            is_err = not bool(found)
+                        elif self._bridge.requires_confirmation(tc.name):
                             self._hold_call(tc.id, tc.name, tc.arguments)
                             tool_result = self._confirmation_notice(tc.name, tc.arguments)
                             is_err = False

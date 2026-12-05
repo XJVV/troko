@@ -186,6 +186,18 @@ class TestMapAndCompactTools:
         assert props["session_id"]["type"] == ["string", "null"]
         assert "description" not in props["subject"]
 
+    def test_search_tools_ranks_relevant_capabilities_without_changing_catalog(self, sample_settings, fake_mcp_tools) -> None:
+        registry = self._register_fake(sample_settings, fake_mcp_tools)
+        results = registry.search_tools("guardar registro de estudio", limit=3)
+        assert results and results[0].exposed_name in {"save_study_record", "confirm_study_record"}
+        assert len(registry.specs) == len(fake_mcp_tools)
+
+    def test_tool_view_exposes_only_selected_schemas_plus_discovery(self, sample_settings, fake_mcp_tools) -> None:
+        registry = self._register_fake(sample_settings, fake_mcp_tools)
+        view = registry.tool_view({"get_tasks_today"})
+        assert [d.name for t in view.to_google_tools() for d in t.function_declarations] == ["get_tasks_today", "discover_tools"]
+        assert [t["function"]["name"] for t in view.to_openai_tools()] == ["get_tasks_today", "discover_tools"]
+
 
 # ── connect / close ────────────────────────────────────────────────────
 

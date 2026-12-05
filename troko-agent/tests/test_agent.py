@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -535,3 +536,69 @@ class TestFunctionsPrefixNormalization:
         mock_bridge.call_tool.assert_awaited_with(
             "apply_organize", {"plan_id": "20261204-191500-abc123"}
         )
+
+
+class _FakeRegistryView:
+    def to_google_tools(self): return []
+    def to_openai_tools(self, *, compact=True): return []
+
+
+def _enable_registry_routing(mock_bridge, specs_by_query):
+    mock_bridge.specs = {s.exposed_name: s for items in specs_by_query.values() for s in items}
+    view_calls = []
+    mock_bridge.search_tools = MagicMock(side_effect=lambda q, limit=6: specs_by_query.get(q, [])[:limit])
+    mock_bridge.tool_view = MagicMock(side_effect=lambda names, *, include_discovery=True: (view_calls.append(set(names)), _FakeRegistryView())[1])
+    return view_calls
+
+
+class TestDynamicToolRouting:
+    @pytest.mark.asyncio
+    async def test_dynamic_discovery_adds_tool_and_executes_it(self, agent, mock_bridge):
+        save_tool = SimpleNamespace(exposed_name="save_study_record", server_name="vitaos", description="Guarda un registro de estudio")
+        view_calls = _enable_registry_routing(mock_bridge, {"guardar registro": [save_tool]})
+        agent._cascade._client.models.generate_content.side_effect = [
+            make_gemini_response(function_calls=[("discover_tools", {"query": "guardar registro"})]),
+            make_gemini_response(function_calls=[("save_study_record", {"record": "Álgebra"})]),
+            make_gemini_response(text="Registro guardado."),
+        ]
+        result = await agent.process_turn("Quiero guardar un registro")
+        assert "guardado" in result.lower()
+        mock_bridge.call_tool.assert_awaited_once_with("save_study_record", {"record": "Álgebra"})
+        assert any("save_study_record" in names for names in view_calls)
+
+    @pytest.mark.asyncio
+    async def test_dynamic_discovery_handles_no_matching_tools(self, agent, mock_bridge):
+        unrelated_tool = SimpleNamespace(
+            exposed_name="get_tasks_today",
+            server_name="vitaos",
+            description="Obtiene las tareas de hoy",
+        )
+        _enable_registry_routing(
+            mock_bridge,
+            {"consultar tareas": [unrelated_tool]},
+        )
+        agent._cascade._client.models.generate_content.side_effect = [
+            make_gemini_response(function_calls=[("discover_tools", {"query": "herramienta inexistente"})]),
+            make_gemini_response(text="No encontré una herramienta para esa tarea."),
+        ]
+        result = await agent.process_turn("Haz algo que no existe")
+        assert "no encontré" in result.lower()
+        mock_bridge.call_tool.assert_not_awaited()
+        assert mock_bridge.search_tools.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_discovered_destructive_tool_requires_confirmation(self, agent, mock_bridge):
+        move_tool = SimpleNamespace(exposed_name="move_file", server_name="pc", description="Mueve un archivo")
+        _enable_registry_routing(mock_bridge, {"mover archivo": [move_tool]})
+        mock_bridge.requires_confirmation.side_effect = lambda name: name == "move_file"
+        agent._cascade._client.models.generate_content.side_effect = [
+            make_gemini_response(function_calls=[("discover_tools", {"query": "mover archivo"})]),
+            make_gemini_response(function_calls=[("move_file", {"source": "a.pdf", "destination": "b.pdf"})]),
+            make_gemini_response(text="Necesito tu confirmación para continuar."),
+        ]
+        await agent.process_turn("Quiero mover archivo")
+        assert agent._state_machine.has_pending
+        mock_bridge.call_tool.assert_not_awaited()
+        await agent.process_turn("Sí")
+        mock_bridge.call_tool.assert_awaited_once_with("move_file", {"source": "a.pdf", "destination": "b.pdf"})
+        assert not agent._state_machine.has_pending

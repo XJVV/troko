@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
+import unicodedata
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -31,6 +33,26 @@ _JSON_TO_GEMINI: dict[str, str] = {
 }
 
 _COMPACT_DESC_MAX_CHARS = 120
+
+_SEARCH_SYNONYMS: dict[str, set[str]] = {
+    "guardar": {"save", "store", "write"},
+    "guarda": {"save", "store", "write"},
+    "registro": {"record", "log", "entry"},
+    "registros": {"records", "logs", "entries"},
+    "estudio": {"study"},
+    "estudiar": {"study"},
+    "sesion": {"session"},
+    "sesiones": {"sessions"},
+    "confirmar": {"confirm", "approve"},
+    "descartar": {"discard", "delete"},
+    "buscar": {"search", "find"},
+    "nota": {"note"},
+    "notas": {"notes"},
+    "tarea": {"task"},
+    "tareas": {"tasks"},
+    "proyecto": {"project"},
+    "proyectos": {"projects"},
+}
 
 
 @dataclass
@@ -130,6 +152,49 @@ class ToolRegistry:
         for spec in self._specs.values():
             counts[spec.server_name] = counts.get(spec.server_name, 0) + 1
         return counts
+
+    @staticmethod
+    def _search_tokens(value: str) -> set[str]:
+        """Normalize text and split words, including snake_case identifiers."""
+        norm = unicodedata.normalize("NFKD", value.casefold())
+        plain = "".join(c for c in norm if not unicodedata.combining(c))
+        return set(re.findall(r"[a-z0-9]+", plain))
+
+    def search_tools(self, query: str, *, limit: int = 6) -> list[ToolSpec]:
+        """Find tools using lexical matching and Spanish-English synonyms."""
+        if limit <= 0 or not self._specs:
+            return []
+        stop = {
+            "a", "al", "algo", "con", "de", "del", "el", "en",
+            "la", "las", "lo", "los", "mi", "mis", "para", "por",
+            "que", "quiero", "un", "una", "uno", "y",
+            "the", "to", "and", "for", "with", "please",
+        }
+        terms = self._search_tokens(query) - stop
+        if not terms:
+            return []
+        expanded_terms = set(terms)
+        for term in terms:
+            expanded_terms.update(_SEARCH_SYNONYMS.get(term, set()))
+        ranked: list[tuple[int, int, ToolSpec]] = []
+        for pos, spec in enumerate(self._specs.values()):
+            name_tokens = self._search_tokens(spec.exposed_name)
+            server_tokens = self._search_tokens(spec.server_name)
+            description_tokens = self._search_tokens(spec.description)
+            score = (
+                5 * len(expanded_terms & name_tokens)
+                + 2 * len(expanded_terms & server_tokens)
+                + len(expanded_terms & description_tokens)
+            )
+            if score:
+                ranked.append((score, -pos, spec))
+        ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [item[2] for item in ranked[:limit]]
+
+    def tool_view(self, names: set[str] | list[str] | tuple[str, ...], *, include_discovery: bool = True) -> "ToolRegistryView":
+        allowed = {normalize_tool_name(name) for name in names}
+        allowed.intersection_update(self._specs)
+        return ToolRegistryView(self, allowed, include_discovery=include_discovery)
 
     # ── lifecycle ───────────────────────────────────────────────────────
 
@@ -348,20 +413,24 @@ class ToolRegistry:
             return None
         return self._schema_to_gemini(normalized)
 
-    def to_google_tools(self) -> list[types.Tool]:
-        """Build ``google.genai.types.Tool`` declarations from discovered specs."""
-        if not self._specs:
+    def to_google_tools(self, *, names: set[str] | None = None, include_discovery: bool = False) -> list[types.Tool]:
+        selected = [s for n, s in self._specs.items() if names is None or n in names]
+        if not selected and not include_discovery:
             return []
         declarations = [
             types.FunctionDeclaration(
-                name=spec.exposed_name,
-                description=spec.description or spec.exposed_name,
-                parameters=self._schema_to_gemini(spec.parameters_schema)
-                if spec.parameters_schema
-                else None,
+                name=s.exposed_name,
+                description=s.description or s.exposed_name,
+                parameters=self._schema_to_gemini(s.parameters_schema) if s.parameters_schema else None,
             )
-            for spec in self._specs.values()
+            for s in selected
         ]
+        if include_discovery:
+            declarations.append(types.FunctionDeclaration(
+                name="discover_tools",
+                description="Busca herramientas adicionales disponibles para una tarea. Úsala si falta una capacidad.",
+                parameters=self._schema_to_gemini({"type": "object", "properties": {"query": {"type": "string", "description": "Capacidad o tarea."}}, "required": ["query"]}),
+            ))
         return [types.Tool(function_declarations=declarations)]
 
     def _schema_to_openai(self, node: dict[str, Any], *, compact: bool) -> dict[str, Any]:
@@ -390,10 +459,24 @@ class ToolRegistry:
                 out["required"] = list(node["required"])
         return out
 
-    def to_openai_tools(self, *, compact: bool = True) -> list[dict[str, Any]]:
+
+    def to_openai_tools(
+        self,
+        *,
+        compact: bool = True,
+        names: set[str] | None = None,
+        include_discovery: bool = False,
+    ) -> list[dict[str, Any]]:
         """Build OpenAI/Groq tool payloads, compacting schemas to save TPM tokens."""
         tools_payload: list[dict[str, Any]] = []
-        for spec in self._specs.values():
+
+        selected = [
+            spec
+            for name, spec in self._specs.items()
+            if names is None or name in names
+        ]
+
+        for spec in selected:
             params = (
                 self._schema_to_openai(spec.parameters_schema, compact=compact)
                 if spec.parameters_schema
@@ -404,16 +487,43 @@ class ToolRegistry:
                 if compact
                 else spec.description
             )
-            tools_payload.append(
-                {
-                    "type": "function",
-                    "function": {
-                        "name": spec.exposed_name,
-                        "description": desc,
-                        "parameters": params,
-                    },
-                }
-            )
+
+            tools_payload.append({
+                "type": "function",
+                "function": {
+                    "name": spec.exposed_name,
+                    "description": desc,
+                    "parameters": params,
+                },
+            })
+
+        if include_discovery:
+            discovery_schema = {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Describe la capacidad o tarea que necesitas.",
+                    }
+                },
+                "required": ["query"],
+            }
+
+            tools_payload.append({
+                "type": "function",
+                "function": {
+                    "name": "discover_tools",
+                    "description": (
+                        "Busca herramientas adicionales disponibles. "
+                        "Úsala si falta una capacidad entre las herramientas actuales."
+                    ),
+                    "parameters": self._schema_to_openai(
+                        discovery_schema,
+                        compact=compact,
+                    ),
+                },
+            })
+
         return tools_payload
 
     # ── tool execution ──────────────────────────────────────────────────
@@ -521,3 +631,12 @@ class ToolRegistry:
         """Convenience wrapper returning just the tool output string."""
         res = await self.execute_tool(name, arguments)
         return res.output
+
+
+class ToolRegistryView:
+    def __init__(self, registry: ToolRegistry, names: set[str], *, include_discovery: bool = True) -> None:
+        self._registry, self._names, self._include_discovery = registry, frozenset(names), include_discovery
+    def to_google_tools(self) -> list[types.Tool]:
+        return self._registry.to_google_tools(names=set(self._names), include_discovery=self._include_discovery)
+    def to_openai_tools(self, *, compact: bool = True) -> list[dict[str, Any]]:
+        return self._registry.to_openai_tools(compact=compact, names=set(self._names), include_discovery=self._include_discovery)
