@@ -199,7 +199,7 @@ class TestGatewayServerLoopback:
                 await ws.send(json.dumps({"type": "user_text", "text": "sin autenticar"}))
                 with pytest.raises(ConnectionClosed) as exc_info:
                     await asyncio.wait_for(ws.recv(), timeout=2.0)
-                assert exc_info.value.code == 4401
+                assert exc_info.value.rcvd.code == 4401
         finally:
             await gw.stop()
 
@@ -215,7 +215,7 @@ class TestGatewayServerLoopback:
                 await ws.send(pack_audio_frame(STREAM_MIC_IN, FLAG_BOS | FLAG_EOS, 0, b"\\x00" * 32))
                 with pytest.raises(ConnectionClosed) as exc_info:
                     await asyncio.wait_for(ws.recv(), timeout=2.0)
-                assert exc_info.value.code == 4401
+                assert exc_info.value.rcvd.code == 4401
         finally:
             await gw.stop()
 
@@ -235,7 +235,7 @@ class TestGatewayServerLoopback:
                 }))
                 with pytest.raises(ConnectionClosed) as exc_info:
                     await asyncio.wait_for(ws.recv(), timeout=2.0)
-                assert exc_info.value.code == 4403
+                assert exc_info.value.rcvd.code == 4403
                 assert gw.clients == []
         finally:
             await gw.stop()
