@@ -24,6 +24,7 @@ from mcp_vitaos.tools.inbox import capture_inbox as domain_capture_inbox
 from mcp_vitaos.tools.projects import get_project_status as domain_get_project_status
 from mcp_vitaos.tools.search import search_knowledge as domain_search_knowledge
 from mcp_vitaos.tools.study import (
+    _authorized_records_dir,
     cleanup_stale_records,
 )
 from mcp_vitaos.tools.study import (
@@ -106,10 +107,11 @@ async def _run_tool(call: Callable[[], Awaitable[BaseModel]]) -> str:
 @asynccontextmanager
 async def app_lifespan(server: FastMCP) -> AsyncIterator[None]:
     settings = get_settings()
-    if settings.staging_dir is not None:
-        records_dir = settings.staging_dir / "study_records"
-        if records_dir.is_dir():
-            cleanup_stale_records(records_dir, max_age_hours=24)
+    try:
+        records_dir = _authorized_records_dir(settings)
+        cleanup_stale_records(records_dir, max_age_hours=24)
+    except ValueError as exc:
+        logger.warning("Skipping stale study draft cleanup: %s", exc)
 
     client = get_client()
     try:
