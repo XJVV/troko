@@ -1,10 +1,24 @@
+from ipaddress import ip_address
 from types import TracebackType
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 
 from mcp_vitaos.models.common import ObsidianAPIError
+
+def _tls_verify_for_url(base_url: str) -> bool:
+    """Allow the plugin's self-signed certificate only on loopback; verify remote TLS."""
+    parsed = urlsplit(base_url)
+    if parsed.scheme.casefold() != "https" or not parsed.hostname:
+        raise ValueError("OBSIDIAN_BASE_URL must be an HTTPS URL with a hostname.")
+    host = parsed.hostname.casefold()
+    try:
+        loopback = ip_address(host).is_loopback
+    except ValueError:
+        loopback = host == "localhost"
+    return not loopback
+
 
 
 class ObsidianClient:
@@ -27,7 +41,7 @@ class ObsidianClient:
             self._client = httpx.AsyncClient(
                 base_url=self.base_url,
                 headers=headers,
-                verify=False,
+                verify=_tls_verify_for_url(self.base_url),
                 timeout=15.0,
             )
 
