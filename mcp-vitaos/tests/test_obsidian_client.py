@@ -75,3 +75,16 @@ async def test_client_context_manager(base_url: str, api_key: str) -> None:
         async with ObsidianClient(base_url=base_url, api_key=api_key) as client:
             status = await client.get_status()
             assert status["status"] == "OK"
+
+
+
+def test_quote_vault_path_rejects_traversal_and_hidden_components(
+    base_url: str, api_key: str
+) -> None:
+    client = ObsidianClient(base_url=base_url, api_key=api_key)
+    with pytest.raises(ValueError, match="cannot traverse"):
+        client._quote_vault_path("03 Projects/../../secret.md")
+    with pytest.raises(ValueError, match="hidden directories"):
+        client._quote_vault_path("00 System/.obsidian/plugins/data.json")
+    with pytest.raises(ValueError, match="hidden directories"):
+        client._quote_vault_path(".mcp_staging/study_records/draft.md")
