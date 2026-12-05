@@ -228,6 +228,7 @@ def test_runtime_reads_the_shipped_json_and_the_default_trash(
 
     rt = server.get_runtime()
 
-    assert rt.policy.write_roots == [home]  # the shipped file opts in to "~"
+    assert rt.policy.write_roots == [home / "Descargas", home / "Documentos"]
+    assert rt.policy.organize_roots == [home / "Descargas", home / "Documentos"]
     assert rt.files.trash_dir == home / ".local/share/Trash"
     assert rt.targets.desktop_apps is True
