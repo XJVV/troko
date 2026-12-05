@@ -212,7 +212,7 @@ class TrokoAgent:
         pending = self._state_machine.pending
         if pending is None or not pending.calls:
             return "No hay ninguna acción pendiente de confirmación."
-        if action_id and action_id != pending.action_id:
+        if not action_id or action_id != pending.action_id:
             return "Esa confirmación ya no está activa."
 
         held = self._state_machine.pop_pending()
