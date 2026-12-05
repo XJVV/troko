@@ -1,9 +1,10 @@
 from datetime import date
 from typing import Any
 
-from mcp_vitaos.models.common import ObsidianAPIError
+from mcp_vitaos.models.common import ObsidianAPIError, VitaOSToolError
 from mcp_vitaos.models.tasks import TaskItem, TasksResult
 from mcp_vitaos.obsidian_client import ObsidianClient
+from mcp_vitaos.tools.vault import _normalize_vault_path
 from mcp_vitaos.utils.tasks_parser import extract_tasks_from_markdown
 
 _TASK_FOLDERS = ["03 Projects", "04 Estudios", "01 Inbox"]
@@ -16,8 +17,14 @@ async def get_candidate_files(client: ObsidianClient) -> list[str]:
     try:
         search_results = await client.search_text("- [ ]")
         for match in search_results:
-            path = match.get("filename") or match.get("path")
-            if path and path.endswith(".md"):
+            raw_path = match.get("filename") or match.get("path")
+            if not raw_path:
+                continue
+            try:
+                path = _normalize_vault_path(str(raw_path))
+            except VitaOSToolError:
+                continue
+            if path.endswith(".md"):
                 candidate_paths.add(path)
     except ObsidianAPIError:
         pass
