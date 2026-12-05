@@ -85,5 +85,11 @@ async def test_read_note_truncates_and_blocks_traversal_and_binaries(
     with pytest.raises(VitaOSToolError, match="Invalid vault path"):
         await read_note(ReadNoteInput(path="../secret.md"), client)
 
+    with pytest.raises(VitaOSToolError, match="hidden vault path"):
+        await read_note(ReadNoteInput(path="Projects/.mcp_staging/secret.md"), client)
+
+    with pytest.raises(VitaOSToolError, match="hidden vault path"):
+        await read_note(ReadNoteInput(path="00 System/.obsidian/plugins/data.json"), client)
+
     with pytest.raises(VitaOSToolError, match="binary"):
         await read_note(ReadNoteInput(path="E.T.pdf"), client)
