@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from typing import Any, Literal
 
 from google.genai import types
@@ -41,8 +42,30 @@ class CanonicalMessage(BaseModel):
 class CanonicalHistory:
     """Mutable canonical message log with turn-preserving windowing & rollback."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        on_change: Callable[[list[CanonicalMessage]], None] | None = None,
+    ) -> None:
         self._messages: list[CanonicalMessage] = []
+        self._on_change = on_change
+
+    def restore(self, messages: list[CanonicalMessage]) -> None:
+        """Replace in-memory history from durable storage without writing it back."""
+        self._messages = list(messages)
+
+    def _changed(self) -> None:
+        if self._on_change is not None:
+            self._on_change(list(self._messages))
+
+    def _append(self, message: CanonicalMessage) -> CanonicalMessage:
+        self._messages.append(message)
+        try:
+            self._changed()
+        except Exception:
+            self._messages.pop()
+            raise
+        return message
 
     @property
     def messages(self) -> list[CanonicalMessage]:
@@ -56,8 +79,7 @@ class CanonicalHistory:
         if not cleaned:
             raise ValueError("Cannot add an empty user message to CanonicalHistory.")
         msg = CanonicalMessage(role="user", content=cleaned)
-        self._messages.append(msg)
-        return msg
+        return self._append(msg)
 
     def add_assistant_text(
         self, text: str, *, provider_model: str | None = None
@@ -67,8 +89,7 @@ class CanonicalHistory:
             content=text.strip(),
             provider_model=provider_model,
         )
-        self._messages.append(msg)
-        return msg
+        return self._append(msg)
 
     def add_assistant_tool_calls(
         self,
@@ -85,8 +106,7 @@ class CanonicalHistory:
             provider_model=provider_model,
             google_raw_content=google_raw_content,
         )
-        self._messages.append(msg)
-        return msg
+        return self._append(msg)
 
     def add_tool_result(
         self,
@@ -106,8 +126,7 @@ class CanonicalHistory:
                 is_error=is_error,
             ),
         )
-        self._messages.append(msg)
-        return msg
+        return self._append(msg)
 
     def rollback_failed_turn(self) -> None:
         """Keep history structurally valid after a failed turn."""
@@ -116,8 +135,9 @@ class CanonicalHistory:
         last_role = self._messages[-1].role
         if last_role == "user":
             self._messages.pop()
+            self._changed()
         elif last_role == "tool":
-            self._messages.append(
+            self._append(
                 CanonicalMessage(
                     role="assistant",
                     content="(No pude completar la respuesta.)",
