@@ -73,6 +73,10 @@ class TestBinaryAudioProtocol:
             unpack_audio_frame(b"\x99\x00\x00\x00")
         with pytest.raises(ProtocolError):
             parse_client_message("{broken")
+        with pytest.raises(ProtocolError):
+            parse_client_message(
+                json.dumps({"type": "confirmation_response", "decision": "approve"})
+            )
 
     def test_role_filtering_matches_contract(self) -> None:
         for evt in ("state_change", "barge_in", "confirmation_request", "confirmation_response", "ping"):
