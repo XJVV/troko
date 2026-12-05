@@ -50,5 +50,14 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
+      - name: Install sibling MCP servers for agent integration tests
+        if: matrix.package == 'troko-agent'
+        run: |
+          python -m venv ../mcp-vitaos/.venv
+          ../mcp-vitaos/.venv/bin/python -m pip install --upgrade pip
+          ../mcp-vitaos/.venv/bin/python -m pip install -e ../mcp-vitaos
+          python -m venv ../mcp-pc-control/.venv
+          ../mcp-pc-control/.venv/bin/python -m pip install --upgrade pip
+          ../mcp-pc-control/.venv/bin/python -m pip install -e ../mcp-pc-control
       - name: Run test suite
         run: python -m pytest -q
