@@ -61,7 +61,14 @@ async def test_get_tasks_today_filters_correctly(
 
     # Mock search returning candidate file
     respx_mock.post("/search/simple/").mock(
-        return_value=httpx.Response(200, json=[{"filename": file_path}])
+        return_value=httpx.Response(
+            200,
+            json=[
+                {"filename": file_path},
+                {"filename": ".obsidian/plugins/private.md"},
+                {"filename": "03 Projects/../../secret.md"},
+            ],
+        )
     )
 
     note_content = f"""# Test Project
