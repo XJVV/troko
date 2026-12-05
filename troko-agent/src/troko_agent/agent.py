@@ -33,6 +33,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+PENDING_CONFIRMATION_TTL_SECONDS = 300
+
 _SILENCE_SENTINELS = frozenset(
     {
         "user didn't respond yet.",
@@ -212,6 +214,8 @@ class TrokoAgent:
         pending = self._state_machine.pending
         if pending is None or not pending.calls:
             return "No hay ninguna acción pendiente de confirmación."
+        if self._pending_expired(pending):
+            return await self._expire_pending(pending)
         if not action_id or action_id != pending.action_id:
             return "Esa confirmación ya no está activa."
 
@@ -238,10 +242,12 @@ class TrokoAgent:
 
         # Bug #3 deterministic confirmation barrier (AWAITING_CONFIRMATION).
         if self._state_machine.has_pending:
-            decision = classify_confirmation(cleaned)
             pending = self._state_machine.pending
             assert pending is not None
+            if self._pending_expired(pending):
+                return await self._expire_pending(pending)
 
+            decision = classify_confirmation(cleaned)
             if decision == ConfirmationDecision.APPROVE:
                 held = self._state_machine.pop_pending()
                 assert held is not None
@@ -281,6 +287,21 @@ class TrokoAgent:
         return await self._run_llm_turn(cleaned)
 
     # ── deterministic confirmation helpers ──────────────────────────────
+
+    def _pending_expired(self, pending: PendingAction) -> bool:
+        return self._clock() - pending.created_at >= PENDING_CONFIRMATION_TTL_SECONDS
+
+    async def _expire_pending(self, pending: PendingAction) -> str:
+        held = self._state_machine.pop_pending()
+        if held is not None:
+            logger.warning("⌛ Confirmación %s expiró sin ejecutar acciones", held.action_id)
+            await self._discard_held_drafts(held)
+        message = "La confirmación expiró. No ejecuté nada; dime de nuevo si quieres hacerlo."
+        await self._state_machine.transition(AgentState.IDLE)
+        await self._bus.publish(
+            AssistantTextEvent(text=message, model_used="deterministic", latency_ms=0)
+        )
+        return message
 
     async def _discard_held_drafts(self, held: PendingAction) -> None:
         for call in held.calls:
