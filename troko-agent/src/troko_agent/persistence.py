@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import logging
 import os
 import sqlite3
@@ -9,7 +10,7 @@ import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TextIO
 
 if TYPE_CHECKING:
     from troko_agent.llm.canonical_history import CanonicalMessage
@@ -19,6 +20,7 @@ logger = logging.getLogger(__name__)
 SCHEMA_VERSION = 1
 DEFAULT_HISTORY_RETENTION = 500
 MAX_MESSAGE_BYTES = 256_000
+MAX_HISTORY_BYTES = 16_000_000
 
 
 class PersistenceError(RuntimeError):
@@ -44,6 +46,7 @@ class SQLiteAgentStore:
         self.max_messages = max_messages
         self._connection: sqlite3.Connection | None = None
         self._conversation_id: str | None = None
+        self._lock_file: TextIO | None = None
         self._lock = threading.RLock()
 
     @property
@@ -65,6 +68,17 @@ class SQLiteAgentStore:
                 self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 if not parent_existed:
                     self.path.parent.chmod(0o700)
+                lock_path = self.path.with_name(self.path.name + ".lock")
+                lock_file = lock_path.open("a+", encoding="utf-8")
+                os.chmod(lock_path, 0o600)
+                try:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    lock_file.close()
+                    raise PersistenceError(
+                        "Another Troko process is already using this agent database."
+                    ) from exc
+                self._lock_file = lock_file
                 connection = sqlite3.connect(
                     self.path,
                     timeout=5.0,
@@ -130,6 +144,10 @@ class SQLiteAgentStore:
                     self._connection = None
                 elif connection is not None:
                     connection.close()
+                if self._lock_file is not None:
+                    fcntl.flock(self._lock_file.fileno(), fcntl.LOCK_UN)
+                    self._lock_file.close()
+                    self._lock_file = None
                 if isinstance(exc, PersistenceError):
                     raise
                 raise PersistenceError(f"Could not open agent database at {self.path}: {exc}") from exc
@@ -156,13 +174,16 @@ class SQLiteAgentStore:
             connection = self._require_connection()
             conversation_id = self._require_conversation()
             payloads: list[str] = []
-            for message in messages:
+            for message in messages[-self.max_messages :]:
                 payload = message.model_dump_json(exclude={"google_raw_content"})
-                if len(payload.encode("utf-8")) > MAX_MESSAGE_BYTES:
+                payload_size = len(payload.encode("utf-8"))
+                if payload_size > MAX_MESSAGE_BYTES:
                     raise PersistenceError("A conversation message exceeds the persistence size limit.")
                 payloads.append(payload)
 
-            retained = payloads[-self.max_messages :]
+            if sum(len(payload.encode("utf-8")) for payload in payloads) > MAX_HISTORY_BYTES:
+                raise PersistenceError("Conversation history exceeds the total persistence size limit.")
+            retained = payloads
             now = _utc_now()
             try:
                 connection.execute("BEGIN IMMEDIATE")
@@ -200,6 +221,10 @@ class SQLiteAgentStore:
                 logger.warning("Could not checkpoint agent database WAL", exc_info=True)
             finally:
                 connection.close()
+                if self._lock_file is not None:
+                    fcntl.flock(self._lock_file.fileno(), fcntl.LOCK_UN)
+                    self._lock_file.close()
+                    self._lock_file = None
 
     def _require_connection(self) -> sqlite3.Connection:
         if self._connection is None:
