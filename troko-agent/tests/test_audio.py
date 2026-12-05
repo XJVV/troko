@@ -263,7 +263,7 @@ class TestRecordTurn:
         assert audio.size == 3 * block_size
 
     @patch("troko_agent.audio.pipeline.time.time")
-    @patch("troko_agent.audio.pipeline.sd.InputStream")
+    @patch("troko_agent.audio.pipeline._get_sounddevice")
     @patch("troko_agent.audio.pipeline.PiperVoice")
     @patch("troko_agent.audio.pipeline.WhisperModel")
     def test_idle_listen_timeout_returns_empty_array(
