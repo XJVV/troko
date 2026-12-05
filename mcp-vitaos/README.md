@@ -29,6 +29,7 @@ Edita `.env` con:
 - `OBSIDIAN_API_KEY`: Tu API key generada en los ajustes del plugin Local REST API en Obsidian.
 - `OBSIDIAN_BASE_URL`: URL base del plugin (por defecto `https://127.0.0.1:27124`).
 - `VAULT_ROOT`: Ruta absoluta a tu bóveda `VitaOS`.
+- `STUDY_PROGRAM`: (Opcional) Programa académico para los registros de estudio; por defecto `Mecatrónica`.
 - `STAGING_DIR`: (Opcional) Ruta de staging; por defecto `{VAULT_ROOT}/.mcp_staging`.
 
 `OBSIDIAN_BASE_URL` debe usar HTTPS. Para el certificado autofirmado del plugin local,
