@@ -26,6 +26,7 @@ from troko_agent.core.state_machine import (
 from troko_agent.llm.canonical_history import CanonicalHistory, ToolCallPart
 from troko_agent.llm.cascade import LLMCascade, ProviderCallError
 from troko_agent.mcp.registry import normalize_tool_name
+from troko_agent.persistence import SQLiteAgentStore
 
 if TYPE_CHECKING:
     from troko_agent.config import Settings
@@ -146,7 +147,11 @@ class TrokoAgent:
         self._state_machine = state_machine or AgentStateMachine(self._bus, clock=clock)
         self._cascade = cascade or LLMCascade(settings, clock=clock)
         self._clock = clock
-        self._history = CanonicalHistory()
+        self._store = SQLiteAgentStore(
+            settings.agent_db_path,
+            max_messages=settings.max_persisted_history_messages,
+        )
+        self._history = CanonicalHistory(on_change=self._persist_history)
         self._tools: Any = None
         self._initialized = False
 
@@ -180,20 +185,37 @@ class TrokoAgent:
 
     # ── lifecycle ───────────────────────────────────────────────────────
 
+    def _persist_history(self, messages: list[Any]) -> None:
+        """Synchronously commit each canonical history change when storage is active."""
+        if self._store.is_open:
+            self._store.replace_history(messages)
+
     async def initialize(self) -> None:
-        """Connect MCP servers and initialise LLM cascade clients."""
-        self._tools = await self._bridge.connect()
-        self._history.clear()
-        self._state_machine.clear_pending()
-        self._cascade.initialize()
-        await self._state_machine.transition(AgentState.IDLE, force=True)
-        self._initialized = True
+        """Restore durable conversation history, then connect MCP and LLM services."""
+        self._store.open()
+        try:
+            self._history.restore(self._store.load_history())
+            self._tools = await self._bridge.connect()
+            # Pending confirmations are deliberately memory-only. A restart must never
+            # turn an old approval into an executable authorization.
+            self._state_machine.clear_pending()
+            self._cascade.initialize()
+            await self._state_machine.transition(AgentState.IDLE, force=True)
+            self._initialized = True
+        except Exception:
+            self._store.close()
+            raise
 
     async def shutdown(self) -> None:
-        """Close provider HTTP sessions and MCP subprocesses cleanly."""
+        """Close provider sessions, MCP subprocesses, and the durable journal cleanly."""
         self._initialized = False
-        await self._cascade.shutdown()
-        await self._bridge.close()
+        try:
+            await self._cascade.shutdown()
+        finally:
+            try:
+                await self._bridge.close()
+            finally:
+                self._store.close()
 
     # ── turn & confirmation entry points ────────────────────────────────
 
