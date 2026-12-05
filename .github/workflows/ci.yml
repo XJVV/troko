@@ -59,5 +59,7 @@ jobs:
           python -m venv ../mcp-pc-control/.venv
           ../mcp-pc-control/.venv/bin/python -m pip install --upgrade pip
           ../mcp-pc-control/.venv/bin/python -m pip install -e ../mcp-pc-control
+          mkdir -p "$RUNNER_TEMP/troko-vitaos-vault"
+          printf 'OBSIDIAN_API_KEY=ci-test-key\nVAULT_ROOT=%s\n' "$RUNNER_TEMP/troko-vitaos-vault" > ../mcp-vitaos/.env
       - name: Run test suite
         run: python -m pytest -q
