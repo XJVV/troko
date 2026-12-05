@@ -259,14 +259,28 @@ async def save_study_record(
     body = "\n".join(body_lines)
     content = build_note(frontmatter, body)
 
-    filename = _validate_path_segment(f"Record - Estudio {clean_subject} {today}.md", "filename")
+    base_filename = _validate_path_segment(
+        f"Record - Estudio {clean_subject} {today}.md", "filename"
+    )
 
     records_dir = _authorized_records_dir(settings)
     records_dir.mkdir(parents=True, exist_ok=True)
     cleanup_stale_records(records_dir, max_age_hours=24)
 
-    staging_file = records_dir / filename
-    staging_file.write_text(content, encoding="utf-8")
+    # Never overwrite another unconfirmed draft for the same subject and date.
+    while True:
+        filename = base_filename
+        staging_file = records_dir / filename
+        try:
+            with staging_file.open("x", encoding="utf-8") as handle:
+                handle.write(content)
+            break
+        except FileExistsError:
+            suffix = uuid4().hex[:8]
+            filename = _validate_path_segment(
+                f"Record - Estudio {clean_subject} {today} {suffix}.md", "filename"
+            )
+            staging_file = records_dir / filename
 
     target_vault_path = _build_validated_vault_target(
         settings,
