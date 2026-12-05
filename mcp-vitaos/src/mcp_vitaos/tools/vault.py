@@ -104,7 +104,7 @@ async def _resolve_note_path(raw_path: str, client: ObsidianClient) -> str | Non
             if item.get("type") == "folder":
                 continue
             name = str(item.get("name", "")).strip("/")
-            if not name:
+            if not name or name.startswith("."):
                 continue
             rel = f"{folder}/{name}" if folder else name
             if rel.casefold() == target_cf or name.casefold() in (target_stem, with_md):
