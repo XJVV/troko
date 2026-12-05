@@ -195,6 +195,7 @@ class TrokoAgent:
         self._store.open()
         try:
             self._history.restore(self._store.load_history())
+            self._history.recover_after_restart()
             self._tools = await self._bridge.connect()
             # Pending confirmations are deliberately memory-only. A restart must never
             # turn an old approval into an executable authorization.
