@@ -31,6 +31,10 @@ Edita `.env` con:
 - `VAULT_ROOT`: Ruta absoluta a tu bóveda `VitaOS`.
 - `STAGING_DIR`: (Opcional) Ruta de staging; por defecto `{VAULT_ROOT}/.mcp_staging`.
 
+`OBSIDIAN_BASE_URL` debe usar HTTPS. Para el certificado autofirmado del plugin local,
+la verificación TLS solo se desactiva en `localhost` o loopback; los endpoints remotos
+validan el certificado TLS normalmente.
+
 ## Ejecución
 
 ### Como servidor stdio (para MCP clients como Antigravity / Claude)
