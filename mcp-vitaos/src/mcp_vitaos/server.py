@@ -45,6 +45,7 @@ from mcp_vitaos.tools.vault import read_note as domain_read_note
 logger = logging.getLogger("mcp_vitaos")
 
 READ_ONLY = {"readOnlyHint": True, "destructiveHint": False}
+DESTRUCTIVE = {"readOnlyHint": False, "destructiveHint": True}
 
 _client: ObsidianClient | None = None
 
@@ -216,7 +217,7 @@ async def save_study_record(
     return await _run_tool(lambda: domain_save_study_record(inp, settings, client))
 
 
-@mcp.tool()
+@mcp.tool(annotations=DESTRUCTIVE)
 async def confirm_study_record(staging_path: str) -> str:
     """Confirm a staged study record and move it to 04 Estudios/."""
     client = get_client()
@@ -225,7 +226,7 @@ async def confirm_study_record(staging_path: str) -> str:
     return await _run_tool(lambda: domain_confirm_study_record(inp, settings, client))
 
 
-@mcp.tool()
+@mcp.tool(annotations=DESTRUCTIVE)
 async def discard_study_record(staging_path: str) -> str:
     """Discard and delete a staged draft study record."""
     settings = get_settings()
