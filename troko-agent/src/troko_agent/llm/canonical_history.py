@@ -58,6 +58,76 @@ class CanonicalHistory:
         if self._on_change is not None:
             self._on_change(list(self._messages))
 
+    def recover_after_restart(self) -> None:
+        """Mark interrupted tool calls and invalidate unanswered confirmation prompts."""
+        answered_ids = {
+            message.tool_result.tool_call_id
+            for message in self._messages
+            if message.role == "tool" and message.tool_result is not None
+        }
+        interrupted: list[tuple[str, str]] = []
+        for message in self._messages:
+            if message.role != "assistant":
+                continue
+            for call in message.tool_calls:
+                if call.id not in answered_ids:
+                    interrupted.append((call.id, call.name))
+
+        for call_id, name in interrupted:
+            self._append(
+                CanonicalMessage(
+                    role="tool",
+                    content=(
+                        "[INTERRUPTED] Troko se reinició antes de registrar el resultado "
+                        "de esta herramienta. El resultado puede ser incierto. No repitas "
+                        "la operación automáticamente; verifica primero su estado."
+                    ),
+                    tool_result=ToolResultPart(
+                        tool_call_id=call_id,
+                        name=name,
+                        content=(
+                            "[INTERRUPTED] Troko se reinició antes de registrar el resultado "
+                            "de esta herramienta. El resultado puede ser incierto. No repitas "
+                            "la operación automáticamente; verifica primero su estado."
+                        ),
+                        is_error=True,
+                    ),
+                )
+            )
+
+        confirmation_indices = [
+            index
+            for index, message in enumerate(self._messages)
+            if message.role == "tool"
+            and message.tool_result is not None
+            and message.tool_result.content.startswith("[CONFIRMACIÓN REQUERIDA]")
+        ]
+        if not confirmation_indices:
+            return
+
+        latest_confirmation = confirmation_indices[-1]
+        following = self._messages[latest_confirmation + 1 :]
+        if any(message.role == "user" for message in following):
+            return
+
+        prompt_was_left_open = not following or (
+            following[-1].role == "assistant"
+            and bool(following[-1].content)
+            and ("?" in following[-1].content or "confirm" in following[-1].content.casefold())
+        )
+        if prompt_was_left_open:
+            self._append(
+                CanonicalMessage(
+                    role="assistant",
+                    content=(
+                        "Aviso de recuperación: la confirmación de la sesión anterior ya no "
+                        "está activa y no se ejecutará. Si todavía deseas realizar esa acción, "
+                        "formula de nuevo la solicitud y confirma la nueva operación."
+                    ),
+                    provider_model="deterministic",
+                )
+            )
+
     def _append(self, message: CanonicalMessage) -> CanonicalMessage:
         self._messages.append(message)
         try:
