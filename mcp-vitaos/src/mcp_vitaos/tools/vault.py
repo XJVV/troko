@@ -37,7 +37,7 @@ def _normalize_vault_path(raw: str) -> str:
     parts = PurePosixPath(clean).parts if clean else ()
     if any(part in ("..", ".") for part in parts):
         raise VitaOSToolError("vault", f"Invalid vault path: {raw!r}")
-    if parts and parts[0].startswith("."):
+    if any(part.startswith(".") for part in parts):
         raise VitaOSToolError("vault", f"Access to hidden vault path denied: {raw!r}")
     return "/".join(parts)
 
