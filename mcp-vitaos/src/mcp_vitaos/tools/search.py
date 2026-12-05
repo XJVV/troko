@@ -3,8 +3,8 @@ from typing import Any
 
 from mcp_vitaos.models.common import VitaOSToolError
 from mcp_vitaos.models.search import SearchInput, SearchMatch, SearchResult
-from mcp_vitaos.tools.vault import _normalize_vault_path
 from mcp_vitaos.obsidian_client import ObsidianClient
+from mcp_vitaos.tools.vault import _normalize_vault_path
 
 
 def _extract_excerpt(item: dict[str, Any]) -> str:
