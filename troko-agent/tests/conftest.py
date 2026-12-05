@@ -26,6 +26,7 @@ def sample_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Settings
     return Settings(
         _env_file=None,  # never read the real .env
         mcp_servers_file=tmp_path / "servers.json",  # absent -> vitaos fallback
+        agent_db_path=tmp_path / "agent.sqlite3",
         gemini_api_key="test-key-not-real",
         piper_model=tmp_path / "fake.onnx",
         mcp_server_venv=tmp_path / "python",
