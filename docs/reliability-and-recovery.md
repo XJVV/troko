@@ -50,6 +50,8 @@ Implemented:
 - Restore recent canonical messages subject to the configured retention limit.
 - Reset transient state (listening/thinking/speaking/streaming) to IDLE.
 - Discard pending confirmations. A previous spoken or typed "yes" is never approval after restart.
+- Mark tool calls without a recorded result as interrupted/uncertain in the restored history. Troko is instructed not to replay them automatically.
+- Add an explicit recovery notice when the latest conversation was waiting for a confirmation that no longer exists.
 
 Still pending with the future operation journal:
 - Mark operations left in intent/executing as outcome_unknown.
