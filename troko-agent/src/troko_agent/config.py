@@ -17,7 +17,12 @@ class ConfigError(ValueError):
 
 def _default_agent_db_path() -> Path:
     """Return the XDG-compliant location for Troko's private local state database."""
-    state_home = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
+    configured_state_home = os.environ.get("XDG_STATE_HOME")
+    state_home = (
+        Path(configured_state_home).expanduser()
+        if configured_state_home
+        else Path.home() / ".local" / "state"
+    )
     return state_home / "troko" / "agent.sqlite3"
 
 
