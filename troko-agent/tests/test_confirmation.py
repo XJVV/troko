@@ -412,3 +412,20 @@ async def test_missing_or_stale_action_id_cannot_approve_pending_action(agent, b
 
     await agent.resolve_confirmation(action_id, "approve")
     bridge.call_tool.assert_awaited_once_with("trash_file", {"path": "~/a.txt"})
+
+
+
+@pytest.mark.asyncio
+async def test_expired_confirmation_never_executes_even_if_user_says_yes(agent, bridge) -> None:
+    resolver = TestDeterministicResolution()
+    await resolver.hold(agent)
+    pending = agent.state_machine.pending
+    assert pending is not None
+    agent._clock = lambda: pending.created_at + 301
+
+    reply = await agent.process_turn("sí")
+
+    assert "expiró" in reply
+    bridge.call_tool.assert_not_awaited()
+    assert agent.pending_actions == []
+    assert agent.state == AgentState.IDLE
