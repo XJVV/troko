@@ -11,7 +11,6 @@ import wave
 from typing import TYPE_CHECKING
 
 import numpy as np
-import sounddevice as sd
 from faster_whisper import WhisperModel
 from piper.voice import PiperVoice
 
@@ -34,6 +33,13 @@ _WHISPER_HALLUCINATIONS = frozenset(
         ".",
     }
 )
+
+
+def _get_sounddevice():
+    """Import the audio backend only when microphone capture is requested."""
+    import sounddevice
+
+    return sounddevice
 
 
 def is_whisper_hallucination(text: str) -> bool:
@@ -91,7 +97,7 @@ class AudioPipeline:
         min_blocks = max(1, int(round(self._s.min_speech_seconds / self._s.block_duration)))
 
         print("\n🎙️  Escuchando...")
-        with sd.InputStream(
+        with _get_sounddevice().InputStream(
             samplerate=self._s.sample_rate,
             channels=1,
             dtype="float32",
