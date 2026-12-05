@@ -30,6 +30,7 @@ BUILTIN_BLOCKED_PATHS: tuple[str, ...] = (
     "~/.docker",
     "~/.netrc",
     "~/.password-store",
+    "~/.config",
     "~/.mozilla",
     "~/.local/share/keyrings",
     "**/.env",
