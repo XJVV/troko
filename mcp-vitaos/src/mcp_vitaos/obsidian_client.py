@@ -1,6 +1,7 @@
 from ipaddress import ip_address
 from types import TracebackType
 from typing import Any
+from pathlib import PurePosixPath
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -46,7 +47,13 @@ class ObsidianClient:
             )
 
     def _quote_vault_path(self, vault_path: str) -> str:
-        clean = vault_path.strip().lstrip("/")
+        raw = vault_path.strip().replace("\\", "/")
+        clean = raw.strip("/")
+        parts = PurePosixPath(clean).parts if clean else ()
+        if any(part == ".." or part.startswith(".") for part in parts):
+            raise ValueError("Vault paths cannot traverse or access hidden directories.")
+        if any(ord(char) < 32 or ord(char) == 127 for char in raw):
+            raise ValueError("Vault paths cannot contain control characters.")
         return quote(clean, safe="/")
 
     async def get_status(self) -> dict[str, Any]:
