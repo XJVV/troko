@@ -77,7 +77,14 @@ def test_built_in_secrets_stay_blocked_even_with_an_empty_blocklist(
     make_policy: Callable[..., PathPolicy], home: Path
 ) -> None:
     policy = make_policy(blocked=[])
-    for rel in (".ssh/id_ed25519", ".gnupg", ".aws/credentials", ".mozilla/firefox", ".netrc"):
+    for rel in (
+        ".ssh/id_ed25519",
+        ".gnupg",
+        ".aws/credentials",
+        ".config/gh/hosts.yml",
+        ".mozilla/firefox",
+        ".netrc",
+    ):
         with pytest.raises(PolicyError, match="bloqueada"):
             policy.check(f"~/{rel}")
 
