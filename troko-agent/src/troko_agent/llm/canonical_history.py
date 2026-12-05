@@ -143,6 +143,7 @@ class CanonicalHistory:
 
     def clear(self) -> None:
         self._messages.clear()
+        self._changed()
 
     def add_user(self, text: str) -> CanonicalMessage:
         cleaned = text.strip()
