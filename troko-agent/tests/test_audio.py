@@ -233,7 +233,7 @@ class TestTranscribe:
 
 
 class TestRecordTurn:
-    @patch("troko_agent.audio.pipeline.sd.InputStream")
+    @patch("troko_agent.audio.pipeline._get_sounddevice")
     @patch("troko_agent.audio.pipeline.PiperVoice")
     @patch("troko_agent.audio.pipeline.WhisperModel")
     def test_captures_speech_then_stops_on_silence(
@@ -255,7 +255,7 @@ class TestRecordTurn:
             (silent, False),
             (silent, False),
         ]
-        mock_input_stream.return_value.__enter__.return_value = stream_mock
+        mock_input_stream.return_value.InputStream.return_value.__enter__.return_value = stream_mock
 
         pipeline = AudioPipeline(settings)
         audio = pipeline.record_turn()
