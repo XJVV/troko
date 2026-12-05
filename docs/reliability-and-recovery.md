@@ -7,9 +7,11 @@ Status: **SQLite conversation journal implemented; cross-server idempotency and 
 - Canonical conversation history is stored locally in SQLite and restored during TrokoAgent.initialize().
 - The database defaults to $XDG_STATE_HOME/troko/agent.sqlite3, falling back to ~/.local/state/troko/agent.sqlite3. Override it with AGENT_DB_PATH.
 - SQLite uses WAL, foreign keys, a bounded busy timeout, synchronous=FULL, schema versioning and transactional history replacement.
-- Newly created state directories use owner-only permissions (0700); the database file uses 0600.
-- Persisted history is limited by MAX_PERSISTED_HISTORY_MESSAGES (default 500).
-- Only provider-independent CanonicalMessage data is stored. Gemini google_raw_content, API keys, WebSocket tokens and TLS private keys are not persisted.
+- Newly created state directories use owner-only permissions (0700); the database and process lock files use 0600.
+- An exclusive OS file lock prevents two Troko processes from writing stale history snapshots to the same database.
+- Persisted history is limited by MAX_PERSISTED_HISTORY_MESSAGES (default 500), 256 KB per message and 16 MB total per snapshot.
+- The journal is plaintext local state, not encrypted or a secret vault. Conversation text and tool results are stored locally; use OS/disk encryption and do not send passwords or secrets to Troko.
+- Only provider-independent CanonicalMessage data is stored. Provider-native Gemini google_raw_content and runtime configuration values such as API keys, WebSocket tokens and TLS private keys are not copied from settings into the journal. User-provided text or tool output may still contain sensitive information.
 - Pending confirmations and runtime state remain in memory. On restart, pending confirmations are discarded and runtime state starts at IDLE. An old approval is never restored as executable authorization.
 - PC Control persists move/trash undo records as JSON. A new FileActions instance can recover and undo a completed action.
 - Repeating create_directory is naturally idempotent.
