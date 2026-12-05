@@ -32,6 +32,8 @@ class TestRegression1RealMCPDiscoveryAndMarkdownReading:
         try:
             assert registry.failed_servers == {}
             assert registry.server_tool_counts == {"vitaos": 10, "pc": 14}
+            assert registry.requires_confirmation("confirm_study_record")
+            assert registry.requires_confirmation("discard_study_record")
             names = set(registry.specs)
             for required in (
                 "list_vault",
