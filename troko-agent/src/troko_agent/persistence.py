@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import sqlite3
@@ -61,6 +60,7 @@ class SQLiteAgentStore:
             if self._connection is not None:
                 return
             parent_existed = self.path.parent.exists()
+            connection: sqlite3.Connection | None = None
             try:
                 self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 if not parent_existed:
@@ -128,6 +128,8 @@ class SQLiteAgentStore:
                 if self._connection is not None:
                     self._connection.close()
                     self._connection = None
+                elif connection is not None:
+                    connection.close()
                 if isinstance(exc, PersistenceError):
                     raise
                 raise PersistenceError(f"Could not open agent database at {self.path}: {exc}") from exc
