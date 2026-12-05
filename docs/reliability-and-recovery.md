@@ -6,8 +6,8 @@ cross-server idempotency are not implemented by this change.
 ## Current behavior
 
 - Canonical conversation history is in memory and is cleared by TrokoAgent.initialize().
-- Agent state and pending confirmations are in memory. Restart loses them; old approvals
-  must never be reconstructed as executable actions.
+- Agent state and pending confirmations are in memory. A pending confirmation expires after
+  five minutes; restart also loses it. Old approvals must never be reconstructed as executable actions.
 - PC Control persists move/trash undo records as JSON. A new FileActions instance can
   recover and undo a completed action.
 - Repeating create_directory is naturally idempotent.
