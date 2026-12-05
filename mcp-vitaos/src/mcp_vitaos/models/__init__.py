@@ -11,6 +11,13 @@ from mcp_vitaos.models.study import (
     StudySessionResult,
 )
 from mcp_vitaos.models.tasks import TaskItem, TasksResult
+from mcp_vitaos.models.vault import (
+    ReadNoteInput,
+    ReadNoteResult,
+    VaultEntry,
+    VaultListInput,
+    VaultListResult,
+)
 
 __all__ = [
     "ConfirmStudyRecordInput",
@@ -19,6 +26,8 @@ __all__ = [
     "ObsidianAPIError",
     "ProjectStatus",
     "ProjectStatusInput",
+    "ReadNoteInput",
+    "ReadNoteResult",
     "SearchInput",
     "SearchMatch",
     "SearchResult",
@@ -30,4 +39,7 @@ __all__ = [
     "TaskItem",
     "TasksResult",
     "VitaOSToolError",
+    "VaultEntry",
+    "VaultListInput",
+    "VaultListResult",
 ]
