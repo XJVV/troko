@@ -14,10 +14,12 @@
       "**/.obsidian"
     ],
     "organize_roots": [
-      "~"
+      "~/Descargas",
+      "~/Documentos"
     ],
     "write_roots": [
-      "~"
+      "~/Descargas",
+      "~/Documentos"
     ]
   },
   "apps": {
