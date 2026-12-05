@@ -86,14 +86,14 @@ current_period: C1
     assert staged_file.exists()
     assert draft.filename == f"Record - Estudio Algebra superior {today}.md"
     expected_draft_path = (
-        f"04 Estudios/Ingeniería en Sistemas Computacionales/C1/Algebra superior/{draft.filename}"
+        f"04 Estudios/Mecatrónica/C1/Algebra superior/{draft.filename}"
     )
     assert draft.target_vault_path == expected_draft_path
 
     staged_text = staged_file.read_text(encoding="utf-8")
     assert "type: study-record" in staged_text
     assert f"date: '{today}'" in staged_text or f"date: {today}" in staged_text
-    assert "study: Ingeniería en Sistemas Computacionales" in staged_text
+    assert "study: Mecatrónica" in staged_text
     assert "period: C1" in staged_text
     assert "subject: Algebra superior" in staged_text
     assert "hours: 0.75" in staged_text
@@ -126,7 +126,7 @@ async def test_confirm_study_record_moves_file_and_deletes_staging(
     content = f"""---
 type: study-record
 date: {today}
-study: Ingeniería en Sistemas Computacionales
+study: Mecatrónica
 period: C1
 subject: Fisica 1
 hours: 1.5
@@ -141,7 +141,7 @@ Leyes de Newton
     staged_file.write_text(content, encoding="utf-8")
 
     expected_vault_path = (
-        f"04 Estudios/Ingeniería en Sistemas Computacionales/C1/Fisica 1/{filename}"
+        f"04 Estudios/Mecatrónica/C1/Fisica 1/{filename}"
     )
     quoted = quote(expected_vault_path, safe="/")
     route = respx_mock.put(f"/vault/{quoted}").mock(return_value=httpx.Response(204))
