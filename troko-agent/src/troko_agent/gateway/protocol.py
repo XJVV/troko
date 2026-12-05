@@ -166,7 +166,7 @@ class PongMessage(BaseModel):
 
 class ConfirmationResponseMessage(BaseModel):
     type: Literal["confirmation_response"] = "confirmation_response"
-    action_id: str = Field(default="")
+    action_id: str = Field(min_length=1, max_length=64)
     decision: Literal["approve", "reject"]
     source: Literal["voice", "gui", "hardware_button"] = "gui"
 
