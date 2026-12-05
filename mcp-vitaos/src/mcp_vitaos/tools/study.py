@@ -268,8 +268,8 @@ async def save_study_record(
     cleanup_stale_records(records_dir, max_age_hours=24)
 
     # Never overwrite another unconfirmed draft for the same subject and date.
+    filename = base_filename
     while True:
-        filename = base_filename
         staging_file = records_dir / filename
         try:
             with staging_file.open("x", encoding="utf-8") as handle:
@@ -280,7 +280,6 @@ async def save_study_record(
             filename = _validate_path_segment(
                 f"Record - Estudio {clean_subject} {today} {suffix}.md", "filename"
             )
-            staging_file = records_dir / filename
 
     target_vault_path = _build_validated_vault_target(
         settings,
