@@ -37,7 +37,7 @@ this step. The server still enforces its own policy afterwards, so a "sí" never
     "allowed_roots": ["~"],
     "blocked_paths": ["~/.config", "**/.obsidian"],
     "organize_roots": ["~/Descargas", "~/Documentos"],
-    "write_roots": ["~"]
+    "write_roots": ["~/Descargas", "~/Documentos"]
   },
   "apps": { "editor": { "command": ["ghostty", "-e", "nvim"], "process": "" } },
   "targets": { "uri_schemes": ["http", "https", "spotify", "mailto"], "desktop_apps": true },
@@ -51,7 +51,8 @@ this step. The server still enforces its own policy afterwards, so a "sí" never
   A hard minimum (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.docker`, `~/.netrc`,
   `~/.password-store`, `~/.mozilla`, `~/.local/share/keyrings`, `**/.env`, `**/.git`,
   `**/.venv`) is blocked even if you remove it from the file; the file can only add more.
-* **`write_roots`**: the only places `move_file` / `trash_file` may touch. **Empty (the default)
+* **`write_roots`**: the only places `move_file` / `trash_file` may touch. Prefer narrow folders
+  such as `~/Descargas` and `~/Documentos`, not the whole home directory. **Empty (the default)
   disables them.** Even inside, roots and first-level folders (`~/Documentos`) are protected,
   symlinks are refused, and everything stays on one filesystem.
 * **`organize_roots`**: the only folders `propose_organize` / `apply_organize` may touch. Only
