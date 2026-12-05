@@ -423,10 +423,14 @@ class GatewayServer:
             await self._agent.state_machine.transition(AgentState.LISTENING)
 
         if frame.payload:
-            max_buffer_bytes = max(1, self._settings.max_record_seconds) * AUDIO_SAMPLE_RATE * 2
+            max_buffer_bytes = (
+                max(1, self._settings.max_record_seconds) * AUDIO_SAMPLE_RATE * 2
+            )
             if len(client.rx_pcm_buffer) + len(frame.payload) > max_buffer_bytes:
                 client.rx_pcm_buffer.clear()
-                await client.conn.close(code=4409, reason="Audio utterance exceeds the configured limit")
+                await client.conn.close(
+                    code=4409, reason="Audio utterance exceeds the configured limit"
+                )
                 return
             client.rx_pcm_buffer.extend(frame.payload)
 
