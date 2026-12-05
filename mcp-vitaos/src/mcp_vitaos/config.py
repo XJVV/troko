@@ -10,6 +10,7 @@ class Settings(BaseSettings):
     obsidian_api_key: str
     obsidian_base_url: str = "https://127.0.0.1:27124"
     vault_root: Path
+    study_program: str = "Mecatrónica"
     staging_dir: Path | None = None
 
     model_config = SettingsConfigDict(
