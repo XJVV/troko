@@ -34,9 +34,14 @@ async def get_candidate_files(client: ObsidianClient) -> list[str]:
             try:
                 entries: list[dict[str, Any]] = await client.list_directory(folder)
                 for entry in entries:
-                    name = entry.get("name", "")
-                    if name.endswith(".md"):
-                        candidate_paths.add(f"{folder}/{name}")
+                    name = str(entry.get("name", ""))
+                    raw_path = f"{folder}/{name}"
+                    try:
+                        safe_path = _normalize_vault_path(raw_path)
+                    except VitaOSToolError:
+                        continue
+                    if safe_path.endswith(".md"):
+                        candidate_paths.add(safe_path)
             except ObsidianAPIError:
                 continue
 
