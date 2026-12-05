@@ -11,6 +11,8 @@ your PC, inside a permission policy you control in `pc-control.json`.
 | `media_control(action, player?)` | `play`, `pause`, `play_pause`, `stop`, `next`, `previous`, `status`, `now_playing`, `list_players` through MPRIS (`playerctl`). | 1 |
 | `system_control(action, value?)` | `volume_get/set/up/down`, `mute`, `unmute`, `toggle_mute`, `brightness_get/set/up/down` (`wpctl`, `brightnessctl`). Volume is capped at `max_volume_percent`; brightness never goes below `min_brightness_percent`. | 1 |
 | `list_dir(path)` | Lists a folder (names only, never contents). | 0 |
+| `read_text_file(path, max_chars, offset)` | Reads an allowed text/Markdown/source file with bounded output. | 0 |
+| `create_directory(path)` | Creates a directory and missing parent directories inside `write_roots`; repeated calls are safe. | 1 |
 | `find_files(query, root)` | Finds files/folders by name (accent-insensitive, all words must match). | 0 |
 | `propose_organize(path, by)` | Builds a plan to sort a folder by `category` or `date`. **Moves nothing.** | 1 |
 | `move_file(src, dst)` | Moves/renames a file or folder. A `dst` ending in `/` is a folder (created if missing). Never overwrites. | **2** |
@@ -25,7 +27,7 @@ you answer "sí", and runs them with exactly the arguments that were held; the m
 this step. The server still enforces its own policy afterwards, so a "sí" never gets past
 `blocked_paths`.
 
-No tool reads file contents or runs free-form commands (`run_shell` is planned for the second cut).
+`read_text_file` is the only tool that reads file contents; it is restricted to supported text formats and bounded output. No tool runs free-form commands (`run_shell` is not implemented).
 
 ## `pc-control.json`
 
