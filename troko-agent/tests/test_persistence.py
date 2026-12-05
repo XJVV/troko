@@ -6,7 +6,11 @@ import sqlite3
 import stat
 
 import pytest
-from troko_agent.llm.canonical_history import CanonicalHistory, CanonicalMessage
+from troko_agent.llm.canonical_history import (
+    CanonicalHistory,
+    CanonicalMessage,
+    ToolCallPart,
+)
 from troko_agent.persistence import PersistenceError, SQLiteAgentStore
 
 
@@ -85,3 +89,38 @@ def test_newer_schema_version_fails_closed(tmp_path) -> None:
     store = SQLiteAgentStore(database)
     with pytest.raises(PersistenceError, match="newer than supported"):
         store.open()
+
+
+
+def test_restart_marks_tool_calls_without_recorded_results_as_uncertain() -> None:
+    history = CanonicalHistory()
+    history.add_user("Mueve el archivo")
+    history.add_assistant_tool_calls(
+        [ToolCallPart(id="tool-1", name="move_file", arguments={"src": "/tmp/a"})]
+    )
+
+    history.recover_after_restart()
+
+    recovered = history.messages[-1]
+    assert recovered.role == "tool"
+    assert recovered.tool_result is not None
+    assert recovered.tool_result.is_error is True
+    assert recovered.tool_result.content.startswith("[INTERRUPTED]")
+
+
+def test_restart_invalidates_an_unanswered_confirmation_prompt() -> None:
+    history = CanonicalHistory()
+    history.add_user("Mueve el archivo")
+    history.add_assistant_tool_calls(
+        [ToolCallPart(id="tool-2", name="move_file", arguments={"src": "/tmp/a"})]
+    )
+    history.add_tool_result(
+        "tool-2",
+        "move_file",
+        "[CONFIRMACIÓN REQUERIDA] move_file(...) NO se ha ejecutado todavía.",
+    )
+    history.add_assistant_text("¿Lo confirmas?")
+
+    history.recover_after_restart()
+
+    assert "ya no está activa" in (history.messages[-1].content or "")
