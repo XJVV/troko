@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -85,7 +85,30 @@ class MCPServerConfig(BaseModel):
     cwd: Path
     src: Path | None = None
     enabled: bool = True
+    env_allowlist: list[str] = Field(default_factory=list)
     env: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("env_allowlist")
+    @classmethod
+    def _valid_env_allowlist(cls, values: list[str]) -> list[str]:
+        for name in values:
+            if not name or not name.replace("_", "").isalnum() or not name[0].isalpha():
+                raise ValueError(f"invalid environment variable name: {name!r}")
+        if len(values) != len(set(values)):
+            raise ValueError("duplicate variable in env_allowlist")
+        return values
+
+    @field_validator("env")
+    @classmethod
+    def _valid_env_map(cls, values: dict[str, str]) -> dict[str, str]:
+        for name, value in values.items():
+            if not name or not name.replace("_", "").isalnum() or not name[0].isalpha():
+                raise ValueError(f"invalid environment variable name: {name!r}")
+            if not isinstance(value, str) or "\x00" in value:
+                raise ValueError(f"invalid environment value for {name}")
+            if any(secret in name.upper() for secret in ("TOKEN", "SECRET", "PASSWORD", "API_KEY", "CLIENT_KEY")) and not (value.startswith("${") and value.endswith("}")):
+                raise ValueError(f"sensitive environment variable {name} must reference an external environment variable")
+        return values
 
 
 class _ServersFile(BaseModel):

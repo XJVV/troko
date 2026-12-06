@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import inspect
 import logging
 import re
 import time
@@ -27,6 +28,7 @@ from troko_agent.llm.canonical_history import CanonicalHistory, ToolCallPart
 from troko_agent.llm.cascade import LLMCascade, ProviderCallError
 from troko_agent.mcp.registry import normalize_tool_name
 from troko_agent.persistence import SQLiteAgentStore
+from troko_agent.security.confirmation import ConfirmationEngine
 
 if TYPE_CHECKING:
     from troko_agent.config import Settings
@@ -239,11 +241,24 @@ class TrokoAgent:
             return "No hay ninguna acción pendiente de confirmación."
         if self._pending_expired(pending):
             return await self._expire_pending(pending)
+        current_digest = ConfirmationEngine.digest({
+            "calls": [call.model_dump(mode="json") for call in pending.calls]
+        })
+        if not pending.arguments_digest or current_digest != pending.arguments_digest:
+            self._audit_security_event("confirmation_invalidated", {"action_id": pending.action_id, "reason": "arguments_changed"})
+            self._cancel_staged_operations(pending, reason="arguments_changed")
+            self._state_machine.clear_pending()
+            return "La acción pendiente cambió y la confirmación dejó de ser válida. Vuelve a solicitarla."
         if not action_id or action_id != pending.action_id:
             return "Esa confirmación ya no está activa."
 
         held = self._state_machine.pop_pending()
         assert held is not None
+        self._audit_security_event(
+            "confirmation_approved" if decision == "approve" else "confirmation_rejected",
+            {"action_id": held.action_id, "source": source,
+             "calls": [{"tool": call.name, "arguments": call.args} for call in held.calls]},
+        )
         await self._state_machine.record_decision(held.action_id, decision, source)
 
         if decision == "approve":
@@ -318,6 +333,8 @@ class TrokoAgent:
         held = self._state_machine.pop_pending()
         if held is not None:
             logger.warning("⌛ Confirmación %s expiró sin ejecutar acciones", held.action_id)
+            self._audit_security_event("confirmation_expired", {"action_id": held.action_id})
+            self._cancel_staged_operations(held, reason="confirmation_expired")
             await self._discard_held_drafts(held)
         message = "La confirmación expiró. No ejecuté nada; dime de nuevo si quieres hacerlo."
         await self._state_machine.transition(AgentState.IDLE)
@@ -326,16 +343,43 @@ class TrokoAgent:
         )
         return message
 
+    def _audit_security_event(self, event: str, details: dict[str, Any]) -> None:
+        writer = getattr(self._bridge, "audit_event", None)
+        if callable(writer) and inspect.ismethod(writer):
+            try:
+                writer(event, details=details)
+            except Exception:  # noqa: BLE001
+                logger.warning("Could not persist security audit event %s", event, exc_info=True)
+
+    async def _call_confirmed_tool(self, name: str, arguments: dict[str, Any], *,
+                                   operation_id: str | None = None, confirmation_id: str | None = None,
+                                   cleanup: bool = False) -> str:
+        confirmed_call = getattr(self._bridge, "call_tool_confirmed", None)
+        if callable(confirmed_call) and inspect.ismethod(confirmed_call):
+            return await confirmed_call(name, arguments, operation_id=operation_id,
+                                        confirmation_id=confirmation_id, cleanup=cleanup)
+        # Test doubles and compatible bridges without a separate confirmed entry point
+        # continue to use their original call_tool contract.
+        return await self._bridge.call_tool(name, arguments)
+
+    def _cancel_staged_operations(self, held: PendingAction, *, reason: str) -> None:
+        cancel = getattr(self._bridge, "cancel_operation", None)
+        if callable(cancel) and inspect.ismethod(cancel):
+            for call in held.calls:
+                if call.operation_id:
+                    cancel(call.operation_id, reason=reason)
+
     async def _discard_held_drafts(self, held: PendingAction) -> None:
         for call in held.calls:
             if call.cancel_tool:
                 try:
-                    await self._bridge.call_tool(call.cancel_tool, dict(call.cancel_args))
+                    await self._call_confirmed_tool(call.cancel_tool, dict(call.cancel_args), cleanup=True)
                 except Exception:  # noqa: BLE001
                     logger.warning("Cleanup tool %s failed during cancel", call.cancel_tool)
 
     async def _cancel_pending_batch(self, held: PendingAction) -> str:
         logger.warning("⏹ Acción pendiente cancelada por el usuario")
+        self._cancel_staged_operations(held, reason="user_rejected")
         await self._discard_held_drafts(held)
         msg = "De acuerdo, acción cancelada."
         await self._state_machine.transition(AgentState.IDLE)
@@ -361,7 +405,10 @@ class TrokoAgent:
             for call in held.calls:
                 logger.warning("▶ Ejecutando acción confirmada: %s", self._describe(call))
                 try:
-                    raw = await self._bridge.call_tool(call.name, dict(call.args))
+                    raw = await self._call_confirmed_tool(
+                        call.name, dict(call.args), operation_id=call.operation_id,
+                        confirmation_id=held.action_id if call.operation_id else None,
+                    )
                     clipped = self._clip_tool_result(raw)
                 except Exception as exc:  # noqa: BLE001
                     # A failed MCP call must not strand the agent in EXECUTING_TOOLS.
@@ -446,9 +493,13 @@ class TrokoAgent:
                             tool_result = json.dumps({"query": q, "tools": [{"name": s.exposed_name, "server": s.server_name, "description": s.description[:240]} for s in found], "new_tools_enabled": [s.exposed_name for s in added]}, ensure_ascii=False)
                             is_err = not bool(found)
                         elif self._bridge.requires_confirmation(tc.name):
-                            self._hold_call(tc.id, tc.name, tc.arguments)
-                            tool_result = self._confirmation_notice(tc.name, tc.arguments)
-                            is_err = False
+                            held = self._hold_call(tc.id, tc.name, tc.arguments)
+                            if held:
+                                tool_result = self._confirmation_notice(tc.name, tc.arguments)
+                                is_err = False
+                            else:
+                                tool_result = "[ERROR] La política local no permite preparar esta operación."
+                                is_err = True
                         else:
                             raw = await self._bridge.call_tool(tc.name, tc.arguments)
                             tool_result = self._clip_tool_result(raw)
@@ -562,15 +613,20 @@ class TrokoAgent:
             if sp not in staged_study_paths:
                 staged_study_paths.append(sp)
 
-    @staticmethod
-    def _describe(call: PendingToolCall | Any) -> str:
+    def _describe(self, call: PendingToolCall | Any) -> str:
         name = call.name
         args = getattr(call, "args", None)
         if args is None:
             args = getattr(call, "arguments", {})
+        redactor = getattr(self._bridge, "redact_tool_arguments", None)
+        if callable(redactor) and inspect.ismethod(redactor):
+            args = redactor(name, dict(args))
         return f"{name}({json.dumps(args, ensure_ascii=False)[:300]})"
 
-    def _hold_call(self, call_id: str, name: str, args: dict[str, Any]) -> None:
+    def _hold_call(self, call_id: str, name: str, args: dict[str, Any]) -> bool:
+        current_pending = self._state_machine.pending
+        if current_pending and any(existing.name == name and existing.args == args for existing in current_pending.calls):
+            return True
         cancel_tool: str | None = None
         cancel_args: dict[str, Any] = {}
         if name == "apply_organize" and args.get("plan_id"):
@@ -580,6 +636,19 @@ class TrokoAgent:
             cancel_tool = "discard_study_record"
             cancel_args = {"staging_path": args["staging_path"]}
 
+        authorized = getattr(self._bridge, "is_authorized", None)
+        if callable(authorized) and inspect.ismethod(authorized) and not authorized(name):
+            self._audit_security_event("confirmation_denied", {"tool": name, "reason": "local_policy"})
+            return False
+
+        operation_id: str | None = None
+        stage = getattr(self._bridge, "stage_operation", None)
+        if callable(stage) and inspect.ismethod(stage):
+            operation_id = stage(name, args)
+            if not operation_id:
+                self._audit_security_event("confirmation_denied", {"tool": name, "reason": "operation_staging_failed"})
+                return False
+
         server_for = getattr(self._bridge, "server_for", None)
         server = server_for(name) if callable(server_for) else ""
         pending_call = PendingToolCall(
@@ -587,14 +656,34 @@ class TrokoAgent:
             name=name,
             args=dict(args),
             server=server,
+            operation_id=operation_id,
             cancel_tool=cancel_tool,
             cancel_args=cancel_args,
         )
         risk: Literal["low", "medium", "high"] = (
             "high" if name in ("trash_file", "apply_organize") else "medium"
         )
-        self._state_machine.add_pending_call(pending_call, risk_level=risk)
+        pending = self._state_machine.add_pending_call(pending_call, risk_level=risk)
+        was_added = any(existing.id == call_id for existing in pending.calls)
+        if operation_id:
+            if was_added:
+                attach = getattr(self._bridge, "attach_confirmation", None)
+                if callable(attach) and inspect.ismethod(attach):
+                    try:
+                        attach(operation_id, pending.action_id)
+                    except Exception:  # noqa: BLE001
+                        self._state_machine.remove_pending_call(call_id)
+                        cancel = getattr(self._bridge, "cancel_operation", None)
+                        if callable(cancel) and inspect.ismethod(cancel):
+                            cancel(operation_id, reason="confirmation_attach_failed")
+                        return False
+            else:
+                cancel = getattr(self._bridge, "cancel_operation", None)
+                if callable(cancel) and inspect.ismethod(cancel):
+                    cancel(operation_id, reason="pending_limit")
+        self._audit_security_event("confirmation_requested", {"action_id": pending.action_id, "tool": name, "arguments": args})
         logger.warning("⏸ Pendiente de confirmación: %s", self._describe(pending_call))
+        return was_added
 
     @staticmethod
     def _confirmation_notice(name: str, args: dict[str, Any]) -> str:

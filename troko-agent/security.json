@@ -1,0 +1,596 @@
+{
+  "version": 1,
+  "tools": {
+    "vitaos.list_vault": {
+      "capabilities": [
+        "vitaos.read"
+      ],
+      "operation_type": "read",
+      "risk_level": "low",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": false,
+      "idempotency": "safe",
+      "timeout_seconds": 30
+    },
+    "vitaos.read_note": {
+      "capabilities": [
+        "vitaos.read"
+      ],
+      "operation_type": "read",
+      "risk_level": "low",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": false,
+      "idempotency": "safe",
+      "timeout_seconds": 30
+    },
+    "vitaos.capture_inbox": {
+      "capabilities": [
+        "vitaos.write"
+      ],
+      "operation_type": "write",
+      "risk_level": "medium",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": false,
+      "idempotency": "unsafe",
+      "timeout_seconds": 30
+    },
+    "vitaos.get_tasks_today": {
+      "capabilities": [
+        "vitaos.read"
+      ],
+      "operation_type": "read",
+      "risk_level": "low",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": false,
+      "idempotency": "safe",
+      "timeout_seconds": 30
+    },
+    "vitaos.get_project_status": {
+      "capabilities": [
+        "vitaos.read"
+      ],
+      "operation_type": "read",
+      "risk_level": "low",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": false,
+      "idempotency": "safe",
+      "timeout_seconds": 30
+    },
+    "vitaos.search_knowledge": {
+      "capabilities": [
+        "vitaos.read"
+      ],
+      "operation_type": "read",
+      "risk_level": "low",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": false,
+      "idempotency": "safe",
+      "timeout_seconds": 30
+    },
+    "vitaos.start_study_session": {
+      "capabilities": [
+        "vitaos.write"
+      ],
+      "operation_type": "write",
+      "risk_level": "medium",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": false,
+      "idempotency": "unsafe",
+      "timeout_seconds": 30
+    },
+    "vitaos.save_study_record": {
+      "capabilities": [
+        "vitaos.write"
+      ],
+      "operation_type": "write",
+      "risk_level": "medium",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": false,
+      "idempotency": "unsafe",
+      "timeout_seconds": 30
+    },
+    "vitaos.confirm_study_record": {
+      "capabilities": [
+        "vitaos.write"
+      ],
+      "operation_type": "write",
+      "risk_level": "high",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": true,
+      "idempotency": "unsafe",
+      "timeout_seconds": 30
+    },
+    "vitaos.discard_study_record": {
+      "capabilities": [
+        "vitaos.delete"
+      ],
+      "operation_type": "delete",
+      "risk_level": "high",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": true,
+      "idempotency": "unsafe",
+      "timeout_seconds": 30,
+      "cleanup_only": true
+    },
+    "pc.open_target": {
+      "capabilities": [
+        "pc.execute"
+      ],
+      "operation_type": "execute",
+      "risk_level": "medium",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": false,
+      "idempotency": "unsafe",
+      "timeout_seconds": 30
+    },
+    "pc.media_control": {
+      "capabilities": [
+        "pc.execute"
+      ],
+      "operation_type": "execute",
+      "risk_level": "medium",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": false,
+      "idempotency": "unsafe",
+      "timeout_seconds": 30
+    },
+    "pc.system_control": {
+      "capabilities": [
+        "pc.execute"
+      ],
+      "operation_type": "execute",
+      "risk_level": "medium",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": false,
+      "idempotency": "unsafe",
+      "timeout_seconds": 30
+    },
+    "pc.list_dir": {
+      "capabilities": [
+        "pc.read"
+      ],
+      "operation_type": "read",
+      "risk_level": "low",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": false,
+      "idempotency": "safe",
+      "timeout_seconds": 30
+    },
+    "pc.read_text_file": {
+      "capabilities": [
+        "pc.read"
+      ],
+      "operation_type": "read",
+      "risk_level": "low",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": false,
+      "idempotency": "safe",
+      "timeout_seconds": 30
+    },
+    "pc.find_files": {
+      "capabilities": [
+        "pc.read"
+      ],
+      "operation_type": "read",
+      "risk_level": "low",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": false,
+      "idempotency": "safe",
+      "timeout_seconds": 30
+    },
+    "pc.create_directory": {
+      "capabilities": [
+        "pc.write"
+      ],
+      "operation_type": "write",
+      "risk_level": "medium",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": false,
+      "idempotency": "unsafe",
+      "timeout_seconds": 30
+    },
+    "pc.move_file": {
+      "capabilities": [
+        "pc.write"
+      ],
+      "operation_type": "write",
+      "risk_level": "high",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": true,
+      "idempotency": "unsafe",
+      "timeout_seconds": 30
+    },
+    "pc.trash_file": {
+      "capabilities": [
+        "pc.delete"
+      ],
+      "operation_type": "delete",
+      "risk_level": "high",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": true,
+      "idempotency": "unsafe",
+      "timeout_seconds": 30
+    },
+    "pc.undo_file_action": {
+      "capabilities": [
+        "pc.write"
+      ],
+      "operation_type": "write",
+      "risk_level": "high",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": true,
+      "idempotency": "unsafe",
+      "timeout_seconds": 30
+    },
+    "pc.propose_organize": {
+      "capabilities": [
+        "pc.write"
+      ],
+      "operation_type": "write",
+      "risk_level": "medium",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": false,
+      "idempotency": "unsafe",
+      "timeout_seconds": 30
+    },
+    "pc.apply_organize": {
+      "capabilities": [
+        "pc.write"
+      ],
+      "operation_type": "write",
+      "risk_level": "high",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": true,
+      "idempotency": "unsafe",
+      "timeout_seconds": 30
+    },
+    "pc.discard_organize": {
+      "capabilities": [
+        "pc.delete"
+      ],
+      "operation_type": "delete",
+      "risk_level": "medium",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": false,
+      "idempotency": "unsafe",
+      "timeout_seconds": 30,
+      "cleanup_only": true
+    },
+    "pc.undo_organize": {
+      "capabilities": [
+        "pc.write"
+      ],
+      "operation_type": "write",
+      "risk_level": "high",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": true,
+      "idempotency": "unsafe",
+      "timeout_seconds": 30
+    },
+    "browser.browser_open": {
+      "capabilities": [
+        "browser.read"
+      ],
+      "operation_type": "read",
+      "risk_level": "medium",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": false,
+      "idempotency": "safe",
+      "timeout_seconds": 30
+    },
+    "browser.browser_search": {
+      "capabilities": [
+        "browser.read"
+      ],
+      "operation_type": "read",
+      "risk_level": "medium",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": false,
+      "idempotency": "safe",
+      "timeout_seconds": 30
+    },
+    "browser.browser_get_page": {
+      "capabilities": [
+        "browser.read"
+      ],
+      "operation_type": "read",
+      "risk_level": "low",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": false,
+      "idempotency": "safe",
+      "timeout_seconds": 30
+    },
+    "browser.browser_click": {
+      "capabilities": [
+        "browser.execute"
+      ],
+      "operation_type": "execute",
+      "risk_level": "high",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": true,
+      "idempotency": "unsafe",
+      "timeout_seconds": 30
+    },
+    "browser.browser_fill": {
+      "capabilities": [
+        "browser.write"
+      ],
+      "operation_type": "write",
+      "risk_level": "high",
+      "sensitivity": "confidential",
+      "permissions": [],
+      "requires_confirmation": true,
+      "idempotency": "unsafe",
+      "timeout_seconds": 30
+    },
+    "browser.browser_select": {
+      "capabilities": [
+        "browser.write"
+      ],
+      "operation_type": "write",
+      "risk_level": "medium",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": true,
+      "idempotency": "unsafe",
+      "timeout_seconds": 30
+    },
+    "browser.browser_scroll": {
+      "capabilities": [
+        "browser.read"
+      ],
+      "operation_type": "read",
+      "risk_level": "low",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": false,
+      "idempotency": "safe",
+      "timeout_seconds": 30
+    },
+    "browser.browser_tabs": {
+      "capabilities": [
+        "browser.read"
+      ],
+      "operation_type": "read",
+      "risk_level": "low",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": false,
+      "idempotency": "safe",
+      "timeout_seconds": 30
+    },
+    "browser.browser_screenshot": {
+      "capabilities": [
+        "browser.read"
+      ],
+      "operation_type": "read",
+      "risk_level": "low",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": false,
+      "idempotency": "safe",
+      "timeout_seconds": 30
+    },
+    "browser.browser_download": {
+      "capabilities": [
+        "browser.write"
+      ],
+      "operation_type": "write",
+      "risk_level": "medium",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": true,
+      "idempotency": "unsafe",
+      "timeout_seconds": 30
+    },
+    "browser.browser_session_close": {
+      "capabilities": [
+        "browser.write"
+      ],
+      "operation_type": "write",
+      "risk_level": "low",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": false,
+      "idempotency": "unsafe",
+      "timeout_seconds": 30
+    },
+    "integrations.calendar_list_calendars": {
+      "capabilities": [
+        "integrations.read"
+      ],
+      "operation_type": "read",
+      "risk_level": "low",
+      "sensitivity": "personal",
+      "permissions": [
+        "calendar.read"
+      ],
+      "requires_confirmation": false,
+      "idempotency": "safe",
+      "timeout_seconds": 30
+    },
+    "integrations.calendar_list_events": {
+      "capabilities": [
+        "integrations.read"
+      ],
+      "operation_type": "read",
+      "risk_level": "low",
+      "sensitivity": "personal",
+      "permissions": [
+        "calendar.read"
+      ],
+      "requires_confirmation": false,
+      "idempotency": "safe",
+      "timeout_seconds": 30
+    },
+    "integrations.calendar_get_event": {
+      "capabilities": [
+        "integrations.read"
+      ],
+      "operation_type": "read",
+      "risk_level": "low",
+      "sensitivity": "personal",
+      "permissions": [
+        "calendar.read"
+      ],
+      "requires_confirmation": false,
+      "idempotency": "safe",
+      "timeout_seconds": 30
+    },
+    "integrations.calendar_check_availability": {
+      "capabilities": [
+        "integrations.read"
+      ],
+      "operation_type": "read",
+      "risk_level": "low",
+      "sensitivity": "personal",
+      "permissions": [
+        "calendar.read"
+      ],
+      "requires_confirmation": false,
+      "idempotency": "safe",
+      "timeout_seconds": 30
+    },
+    "integrations.calendar_create_event": {
+      "capabilities": [
+        "integrations.write"
+      ],
+      "operation_type": "write",
+      "risk_level": "high",
+      "sensitivity": "personal",
+      "permissions": [
+        "calendar.write"
+      ],
+      "requires_confirmation": true,
+      "idempotency": "unsafe",
+      "timeout_seconds": 30
+    },
+    "integrations.calendar_update_event": {
+      "capabilities": [
+        "integrations.write"
+      ],
+      "operation_type": "write",
+      "risk_level": "high",
+      "sensitivity": "personal",
+      "permissions": [
+        "calendar.write"
+      ],
+      "requires_confirmation": true,
+      "idempotency": "unsafe",
+      "timeout_seconds": 30
+    },
+    "integrations.calendar_delete_event": {
+      "capabilities": [
+        "integrations.delete"
+      ],
+      "operation_type": "delete",
+      "risk_level": "high",
+      "sensitivity": "personal",
+      "permissions": [
+        "calendar.write"
+      ],
+      "requires_confirmation": true,
+      "idempotency": "unsafe",
+      "timeout_seconds": 30
+    },
+    "integrations.whatsapp_send_text": {
+      "capabilities": [
+        "integrations.communicate"
+      ],
+      "operation_type": "communicate",
+      "risk_level": "high",
+      "sensitivity": "personal",
+      "permissions": [
+        "whatsapp.send"
+      ],
+      "requires_confirmation": true,
+      "idempotency": "unsafe",
+      "timeout_seconds": 30
+    },
+    "integrations.whatsapp_send_template": {
+      "capabilities": [
+        "integrations.communicate"
+      ],
+      "operation_type": "communicate",
+      "risk_level": "high",
+      "sensitivity": "personal",
+      "permissions": [
+        "whatsapp.send"
+      ],
+      "requires_confirmation": true,
+      "idempotency": "unsafe",
+      "timeout_seconds": 30
+    },
+    "integrations.whatsapp_send_media": {
+      "capabilities": [
+        "integrations.communicate"
+      ],
+      "operation_type": "communicate",
+      "risk_level": "high",
+      "sensitivity": "personal",
+      "permissions": [
+        "whatsapp.send"
+      ],
+      "requires_confirmation": true,
+      "idempotency": "unsafe",
+      "timeout_seconds": 30
+    },
+    "integrations.whatsapp_get_message_status": {
+      "capabilities": [
+        "integrations.read"
+      ],
+      "operation_type": "read",
+      "risk_level": "low",
+      "sensitivity": "personal",
+      "permissions": [
+        "whatsapp.read"
+      ],
+      "requires_confirmation": false,
+      "idempotency": "safe",
+      "timeout_seconds": 30
+    },
+    "integrations.whatsapp_list_templates": {
+      "capabilities": [
+        "integrations.read"
+      ],
+      "operation_type": "read",
+      "risk_level": "low",
+      "sensitivity": "personal",
+      "permissions": [
+        "whatsapp.read"
+      ],
+      "requires_confirmation": false,
+      "idempotency": "safe",
+      "timeout_seconds": 30
+    }
+  },
+  "granted_permissions": []
+}

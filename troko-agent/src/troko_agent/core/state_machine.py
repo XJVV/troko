@@ -12,6 +12,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from troko_agent.security.confirmation import ConfirmationEngine
+
 from troko_agent.core.events import (
     AgentState,
     ConfirmationRequestEvent,
@@ -166,6 +168,7 @@ class PendingToolCall(BaseModel):
     name: str
     args: dict[str, Any] = Field(default_factory=dict)
     server: str = ""
+    operation_id: str | None = None
     cancel_tool: str | None = None
     cancel_args: dict[str, Any] = Field(default_factory=dict)
 
@@ -173,12 +176,13 @@ class PendingToolCall(BaseModel):
 class PendingAction(BaseModel):
     """A batch of destructive/draft actions held under one action_id."""
 
-    action_id: str = Field(default_factory=lambda: f"act_{uuid.uuid4().hex[:10]}")
+    action_id: str = Field(default_factory=lambda: f"act_{uuid.uuid4().hex}")
     calls: list[PendingToolCall] = Field(default_factory=list)
     prompt_text: str = ""
     risk_level: Literal["low", "medium", "high"] = "medium"
     targets: list[str] = Field(default_factory=list)
     created_at: float = Field(default_factory=time.monotonic)
+    arguments_digest: str = ""
 
 
 def _extract_targets(calls: list[PendingToolCall]) -> list[str]:
@@ -261,12 +265,25 @@ class AgentStateMachine:
             self._pending.targets = _extract_targets(self._pending.calls)
         return self._pending
 
+    def remove_pending_call(self, call_id: str) -> None:
+        """Remove a held call when its durable operation could not be staged."""
+        if self._pending is None:
+            return
+        self._pending.calls = [call for call in self._pending.calls if call.id != call_id]
+        if not self._pending.calls:
+            self._pending = None
+            return
+        self._pending.targets = _extract_targets(self._pending.calls)
+
     async def finalize_pending_prompt(self, prompt_text: str) -> PendingAction | None:
         """Enter ``AWAITING_CONFIRMATION`` and emit ``ConfirmationRequestEvent``."""
         if not self.has_pending or self._pending is None:
             return None
         self._pending.prompt_text = prompt_text
         self._pending.targets = _extract_targets(self._pending.calls)
+        self._pending.arguments_digest = ConfirmationEngine.digest({
+            "calls": [call.model_dump(mode="json") for call in self._pending.calls]
+        })
         await self.transition(AgentState.AWAITING_CONFIRMATION)
         await self._bus.publish(
             ConfirmationRequestEvent(

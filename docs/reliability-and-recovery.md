@@ -1,72 +1,52 @@
 # Reliability, idempotency and recovery strategy
 
-Status: **SQLite conversation journal implemented; cross-server idempotency and durable operation receipts remain pending.**
+Status: **SQLite conversation history, operation journal, and redacted audit events implemented. Provider-side exactly-once/idempotency receipts remain pending.**
 
 ## Current behavior
 
-- Canonical conversation history is stored locally in SQLite and restored during TrokoAgent.initialize().
-- The database defaults to $XDG_STATE_HOME/troko/agent.sqlite3, falling back to ~/.local/state/troko/agent.sqlite3. Override it with AGENT_DB_PATH.
-- SQLite uses WAL, foreign keys, a bounded busy timeout, synchronous=FULL, schema versioning and transactional history replacement.
+- Canonical conversation history is stored locally in SQLite and restored during `TrokoAgent.initialize()`.
+- The database defaults to `$XDG_STATE_HOME/troko/agent.sqlite3`, falling back to `~/.local/state/troko/agent.sqlite3`.
+- SQLite uses WAL, foreign keys, a bounded busy timeout, `synchronous=FULL`, schema versioning for conversation history, and transactional history replacement.
 - Newly created state directories use owner-only permissions (0700); the database and process lock files use 0600.
 - An exclusive OS file lock prevents two Troko processes from writing stale history snapshots to the same database.
-- Persisted history is limited by MAX_PERSISTED_HISTORY_MESSAGES (default 500), 256 KB per message and 16 MB total per snapshot.
-- The journal is plaintext local state, not encrypted or a secret vault. Conversation text and tool results are stored locally; use OS/disk encryption and do not send passwords or secrets to Troko.
-- Only provider-independent CanonicalMessage data is stored. Provider-native Gemini google_raw_content and runtime configuration values such as API keys, WebSocket tokens and TLS private keys are not copied from settings into the journal. User-provided text or tool output may still contain sensitive information.
-- Pending confirmations and runtime state remain in memory. On restart, pending confirmations are discarded and runtime state starts at IDLE. An old approval is never restored as executable authorization.
-- PC Control persists move/trash undo records as JSON. A new FileActions instance can recover and undo a completed action.
-- Repeating create_directory is naturally idempotent.
-- Replaying a completed move with its original source path fails safely because the source no longer exists; it does not duplicate or overwrite the destination.
-- A timeout can leave an ambiguous result if the side effect happened but its response was lost. Current MCP tools do not share a general idempotency-key contract.
+- Persisted history is bounded by the configured message retention, 256 KB per message and 16 MB total per snapshot.
+- The journal is plaintext local state, not encrypted or a secret vault. Use OS/disk encryption and never send passwords or secrets to Troko.
+- Only provider-independent canonical messages are stored; provider-native payloads and settings credentials are excluded.
+- Pending confirmations and runtime state remain in memory. Their argument digest is checked before approval, action IDs are one-use, and all pending approvals are discarded on restart.
+- The operation journal records tool intent before MCP dispatch, redacted arguments, state transitions, result/error summaries, and optional idempotency keys.
+- The audit table stores redacted confirmation-requested/approved/rejected/expired and operation-created/denied/started/finished/recovered events in the same SQLite database.
+- Interrupted `running` operations become `uncertain`; `created`, `authorized`, `ready`, and `pending_confirmation` operations are cancelled on restart. No uncertain operation is replayed automatically.
+- PC Control continues to persist move/trash undo records as JSON. The journal does not replace the resource-specific undo ledger.
 
-## SQLite journal implemented
+## Operation journal
 
-The current schema contains:
+Tables: `operations`, `operation_events`, and `operation_schema`. Lifecycle:
 
-| Table | Purpose |
-|---|---|
-| conversations | Conversation identity and timestamps |
-| messages | Ordered JSON snapshots of canonical messages |
+`created -> authorized -> pending_confirmation/ready -> running -> succeeded/failed/uncertain/cancelled`
 
-Each history mutation is committed transactionally. The journal retains the newest configured number of messages. Corrupt history and unsupported future schema versions fail startup rather than silently resetting the conversation.
+The current registry integration creates a durable operation record before asking the user to approve a high-risk call, attaches the one-use confirmation action ID, and persists authorization, pending-confirmation, ready, running, and terminal state. Non-confirmed calls are journaled before MCP dispatch. Tool arguments and results are redacted before storage. The journal's unique idempotency-key index prevents duplicate keys inside Troko, but the current MCP protocol does not yet pass those keys through to all providers or servers.
 
-The database is local application state, not a backup. Users should include this file in their own backup strategy if they need long-term retention.
+## Remaining provider-side idempotency protocol
 
-## Remaining idempotent operation protocol
+The following remains pending:
 
-The following is a target design, **not implemented yet**:
+1. Pass the operation ID/idempotency key to every mutating MCP provider.
+2. Persist the key, normalized argument hash, and result at the service that owns the side effect.
+3. Return the prior result for the same key and payload; reject a key reused with different arguments.
+4. Reconcile `uncertain` operations against provider receipts/resource state before allowing a retry.
 
-1. Generate a UUID operation ID before dispatching a mutating tool.
-2. Persist an intent row and commit it before calling MCP.
-3. Pass the same operation ID to the MCP tool as an idempotency key.
-4. The server stores the key, normalized argument hash and result durably. Same key and same hash returns the original result; same key with different arguments is rejected.
-5. Persist the receipt and mark the operation completed transactionally.
-6. Retry side-effecting tools only after server-side deduplication is available.
+Exactly-once execution cannot be guaranteed by the Agent database alone. External APIs may perform an action while a response is lost; those cases remain uncertain until reconciled.
 
-For filesystem operations, use atomic no-overwrite primitives and reconcile source, destination and operation metadata after a crash. Never blindly repeat move/trash.
+## Browser and integrations reliability
 
-For Obsidian writes, reserve the operation ID before creating the note. On retry, verify the existing note's content hash; return the prior result only for the same payload.
+- Browser contexts are isolated by session; all navigation and subresource requests pass URL validation. Private, loopback, link-local and reserved addresses are blocked by default. Downloads are bounded and saved with restrictive permissions.
+- Google Calendar uses OAuth refresh in memory, bounded HTTP timeouts, retry/backoff, per-host pacing, and a circuit breaker. ETags are supported for update/delete conflict detection.
+- WhatsApp uses the official Cloud API. Message status is webhook-driven; webhook requests require Meta HMAC signature validation and event changes are deduplicated in a private SQLite store.
+- Calendar writes/deletes and WhatsApp sends require local permissions and user confirmation. Credentials are injected only into the Integrations MCP process.
 
-## Restart recovery rules
+## Operational limitations
 
-Implemented:
-- Restore recent canonical messages subject to the configured retention limit.
-- Reset transient state (listening/thinking/speaking/streaming) to IDLE.
-- Discard pending confirmations. A previous spoken or typed "yes" is never approval after restart.
-- Mark tool calls without a recorded result as interrupted/uncertain in the restored history. Troko is instructed not to replay them automatically.
-- Add an explicit recovery notice when the latest conversation was waiting for a confirmation that no longer exists.
-
-Still pending with the future operation journal:
-- Mark operations left in intent/executing as outcome_unknown.
-- Reconcile outcome_unknown against the MCP idempotency ledger and actual resource state.
-- If reconciliation is impossible, explain the uncertainty and require a fresh user decision. Never auto-replay destructive actions.
-- Expire abandoned staging drafts using a documented retention period.
-
-## Rollout
-
-1. **Baseline:** WSS for external binds, CI for all packages, replay/recovery tests for the existing file-operation journal, and this design.
-2. **Conversation journal:** SQLite schema, canonical-history serialization, startup restore, retention, permissions and recovery tests — implemented.
-3. **Operation journal:** durable operation IDs and receipts in the agent and mutating PC Control/VitaOS tools — pending.
-4. **Fault injection:** test crashes before dispatch, after side effect, before receipt persistence and during recovery — pending.
-5. **Operations:** document backup/restore, retention, integrity checks and diagnostics — pending.
-
-Exactly-once execution cannot be guaranteed by the agent database alone. It requires idempotency enforcement by the service that owns each side effect.
+- The local SQLite journal is not encrypted and is not a backup.
+- OAuth token refresh values are not persisted by the integration package; inject them through an external secret manager/environment.
+- WhatsApp webhook must be reachable over HTTPS through a trusted reverse proxy.
+- Browser SSRF controls reduce risk but do not replace network-level egress restrictions or a dedicated outbound proxy.

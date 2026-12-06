@@ -1,0 +1,570 @@
+{
+  "version": 1,
+  "default": "deny",
+  "rules": [
+    {
+      "id": "allow-vitaos-list_vault",
+      "server": "vitaos",
+      "tool": "list_vault",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "read"
+      ]
+    },
+    {
+      "id": "allow-vitaos-read_note",
+      "server": "vitaos",
+      "tool": "read_note",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "read"
+      ]
+    },
+    {
+      "id": "allow-vitaos-capture_inbox",
+      "server": "vitaos",
+      "tool": "capture_inbox",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "write"
+      ]
+    },
+    {
+      "id": "allow-vitaos-get_tasks_today",
+      "server": "vitaos",
+      "tool": "get_tasks_today",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "read"
+      ]
+    },
+    {
+      "id": "allow-vitaos-get_project_status",
+      "server": "vitaos",
+      "tool": "get_project_status",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "read"
+      ]
+    },
+    {
+      "id": "allow-vitaos-search_knowledge",
+      "server": "vitaos",
+      "tool": "search_knowledge",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "read"
+      ]
+    },
+    {
+      "id": "allow-vitaos-start_study_session",
+      "server": "vitaos",
+      "tool": "start_study_session",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "write"
+      ]
+    },
+    {
+      "id": "allow-vitaos-save_study_record",
+      "server": "vitaos",
+      "tool": "save_study_record",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "write"
+      ]
+    },
+    {
+      "id": "allow-vitaos-confirm_study_record",
+      "server": "vitaos",
+      "tool": "confirm_study_record",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "write"
+      ]
+    },
+    {
+      "id": "allow-vitaos-discard_study_record",
+      "server": "vitaos",
+      "tool": "discard_study_record",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "delete"
+      ]
+    },
+    {
+      "id": "allow-pc-open_target",
+      "server": "pc",
+      "tool": "open_target",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "execute"
+      ]
+    },
+    {
+      "id": "allow-pc-media_control",
+      "server": "pc",
+      "tool": "media_control",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "execute"
+      ]
+    },
+    {
+      "id": "allow-pc-system_control",
+      "server": "pc",
+      "tool": "system_control",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "execute"
+      ]
+    },
+    {
+      "id": "allow-pc-list_dir",
+      "server": "pc",
+      "tool": "list_dir",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "read"
+      ]
+    },
+    {
+      "id": "allow-pc-read_text_file",
+      "server": "pc",
+      "tool": "read_text_file",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "read"
+      ]
+    },
+    {
+      "id": "allow-pc-find_files",
+      "server": "pc",
+      "tool": "find_files",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "read"
+      ]
+    },
+    {
+      "id": "allow-pc-create_directory",
+      "server": "pc",
+      "tool": "create_directory",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "write"
+      ]
+    },
+    {
+      "id": "allow-pc-move_file",
+      "server": "pc",
+      "tool": "move_file",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "write"
+      ]
+    },
+    {
+      "id": "allow-pc-trash_file",
+      "server": "pc",
+      "tool": "trash_file",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "delete"
+      ]
+    },
+    {
+      "id": "allow-pc-undo_file_action",
+      "server": "pc",
+      "tool": "undo_file_action",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "write"
+      ]
+    },
+    {
+      "id": "allow-pc-propose_organize",
+      "server": "pc",
+      "tool": "propose_organize",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "write"
+      ]
+    },
+    {
+      "id": "allow-pc-apply_organize",
+      "server": "pc",
+      "tool": "apply_organize",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "write"
+      ]
+    },
+    {
+      "id": "allow-pc-discard_organize",
+      "server": "pc",
+      "tool": "discard_organize",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "delete"
+      ]
+    },
+    {
+      "id": "allow-pc-undo_organize",
+      "server": "pc",
+      "tool": "undo_organize",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "write"
+      ]
+    },
+    {
+      "id": "allow-browser-browser_open",
+      "server": "browser",
+      "tool": "browser_open",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "read"
+      ]
+    },
+    {
+      "id": "allow-browser-browser_search",
+      "server": "browser",
+      "tool": "browser_search",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "read"
+      ]
+    },
+    {
+      "id": "allow-browser-browser_get_page",
+      "server": "browser",
+      "tool": "browser_get_page",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "read"
+      ]
+    },
+    {
+      "id": "allow-browser-browser_click",
+      "server": "browser",
+      "tool": "browser_click",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "execute"
+      ]
+    },
+    {
+      "id": "allow-browser-browser_fill",
+      "server": "browser",
+      "tool": "browser_fill",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "confidential",
+      "operation_types": [
+        "write"
+      ]
+    },
+    {
+      "id": "allow-browser-browser_select",
+      "server": "browser",
+      "tool": "browser_select",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "write"
+      ]
+    },
+    {
+      "id": "allow-browser-browser_scroll",
+      "server": "browser",
+      "tool": "browser_scroll",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "read"
+      ]
+    },
+    {
+      "id": "allow-browser-browser_tabs",
+      "server": "browser",
+      "tool": "browser_tabs",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "read"
+      ]
+    },
+    {
+      "id": "allow-browser-browser_screenshot",
+      "server": "browser",
+      "tool": "browser_screenshot",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "read"
+      ]
+    },
+    {
+      "id": "allow-browser-browser_download",
+      "server": "browser",
+      "tool": "browser_download",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "write"
+      ]
+    },
+    {
+      "id": "allow-browser-browser_session_close",
+      "server": "browser",
+      "tool": "browser_session_close",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "write"
+      ]
+    },
+    {
+      "id": "allow-integrations-calendar_list_calendars",
+      "server": "integrations",
+      "tool": "calendar_list_calendars",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "read"
+      ]
+    },
+    {
+      "id": "allow-integrations-calendar_list_events",
+      "server": "integrations",
+      "tool": "calendar_list_events",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "read"
+      ]
+    },
+    {
+      "id": "allow-integrations-calendar_get_event",
+      "server": "integrations",
+      "tool": "calendar_get_event",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "read"
+      ]
+    },
+    {
+      "id": "allow-integrations-calendar_check_availability",
+      "server": "integrations",
+      "tool": "calendar_check_availability",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "read"
+      ]
+    },
+    {
+      "id": "allow-integrations-calendar_create_event",
+      "server": "integrations",
+      "tool": "calendar_create_event",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "write"
+      ]
+    },
+    {
+      "id": "allow-integrations-calendar_update_event",
+      "server": "integrations",
+      "tool": "calendar_update_event",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "write"
+      ]
+    },
+    {
+      "id": "allow-integrations-calendar_delete_event",
+      "server": "integrations",
+      "tool": "calendar_delete_event",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "delete"
+      ]
+    },
+    {
+      "id": "allow-integrations-whatsapp_send_text",
+      "server": "integrations",
+      "tool": "whatsapp_send_text",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "confidential",
+      "operation_types": [
+        "communicate"
+      ]
+    },
+    {
+      "id": "allow-integrations-whatsapp_send_template",
+      "server": "integrations",
+      "tool": "whatsapp_send_template",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "confidential",
+      "operation_types": [
+        "communicate"
+      ]
+    },
+    {
+      "id": "allow-integrations-whatsapp_send_media",
+      "server": "integrations",
+      "tool": "whatsapp_send_media",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "confidential",
+      "operation_types": [
+        "communicate"
+      ]
+    },
+    {
+      "id": "allow-integrations-whatsapp_get_message_status",
+      "server": "integrations",
+      "tool": "whatsapp_get_message_status",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "read"
+      ]
+    },
+    {
+      "id": "allow-integrations-whatsapp_list_templates",
+      "server": "integrations",
+      "tool": "whatsapp_list_templates",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "read"
+      ]
+    }
+  ]
+}

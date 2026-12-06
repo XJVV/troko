@@ -328,6 +328,8 @@ class TestLifecycle:
                 assert captured_params["params"].env["PYTHONPATH"] == os.path.abspath(
                     tmp_path / "mcp" / "src"
                 )
+                assert "GEMINI_API_KEY" not in captured_params["params"].env
+                assert "HOME" in captured_params["params"].env
             finally:
                 await registry.close()
 
@@ -383,12 +385,43 @@ class TestCallTool:
         out = await registry.call_tool("anything", {})
         assert out.startswith("[ERROR]")
 
+
+    @pytest.mark.asyncio
+    async def test_transport_failure_marks_operation_uncertain_without_retry(self, sample_settings) -> None:
+        import sqlite3
+
+        registry = ToolRegistry(sample_settings)
+        session = AsyncMock()
+        session.call_tool = AsyncMock(side_effect=TimeoutError("response lost"))
+        _attach(registry, session, "capture_inbox")
+
+        result = await registry.execute_tool("capture_inbox", {"title": "x"})
+
+        assert result.is_error is True
+        assert result.outcome_uncertain is True
+        session.call_tool.assert_awaited_once()
+        with sqlite3.connect(sample_settings.agent_db_path) as db:
+            state = db.execute("SELECT state FROM operations").fetchone()[0]
+        assert state == "uncertain"
+
     @pytest.mark.asyncio
     async def test_returns_error_for_unknown_tool(self, sample_settings) -> None:
         registry = ToolRegistry(sample_settings)
         _attach(registry, AsyncMock(), "capture_inbox")
         out = await registry.call_tool("nonexistent", {})
-        assert "[ERROR]" in out and "Unknown tool" in out
+        assert "[ERROR]" in out and "no registrada" in out.lower()
+
+    @pytest.mark.asyncio
+    async def test_execute_tool_denies_unregistered_tool_without_dispatch(self, sample_settings) -> None:
+        registry = ToolRegistry(sample_settings)
+        dispatch = AsyncMock()
+        registry._execute_tool_unjournaled = dispatch
+
+        result = await registry.execute_tool("nonexistent", {"command": "unsafe"})
+
+        assert result.is_error is True
+        assert "no registrada" in result.output
+        dispatch.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_returns_error_on_exception(self, sample_settings) -> None:
@@ -894,4 +927,4 @@ class TestNormalizeFunctionsPrefix:
         assert [e.status for e in events] == ["running", "ok"]
 
         err = await registry.call_tool("functions/inexistente", {})
-        assert err == "[ERROR] Unknown tool: inexistente"
+        assert "[ERROR]" in err and "no registrada" in err.lower()

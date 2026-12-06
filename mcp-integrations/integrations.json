@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "providers": {
+    "google_calendar": {
+      "enabled": true,
+      "base_url": "https://www.googleapis.com/calendar/v3"
+    },
+    "whatsapp": {
+      "enabled": true
+    }
+  }
+}

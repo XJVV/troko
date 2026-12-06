@@ -31,6 +31,12 @@ jobs:
           - package: mcp-pc-control
             path: mcp-pc-control
             python-version: "3.12"
+          - package: mcp-browser
+            path: mcp-browser
+            python-version: "3.12"
+          - package: mcp-integrations
+            path: mcp-integrations
+            python-version: "3.12"
     defaults:
       run:
         working-directory: ${{ matrix.path }}

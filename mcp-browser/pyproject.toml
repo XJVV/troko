@@ -1,0 +1,15 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+[project]
+name = "mcp-browser"
+version = "0.1.0"
+description = "Isolated Playwright browser MCP server for Troko"
+requires-python = ">=3.12,<3.13"
+dependencies = ["fastmcp>=2.0", "playwright>=1.48", "pydantic>=2.0"]
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "pytest-asyncio>=0.23"]
+[project.scripts]
+mcp-browser = "mcp_browser.server:main"
+[tool.hatch.build.targets.wheel]
+packages = ["src/mcp_browser"]

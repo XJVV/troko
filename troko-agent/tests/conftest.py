@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -23,6 +24,23 @@ def _isolate_settings_env(monkeypatch: pytest.MonkeyPatch) -> None:
 def sample_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Settings:
     """Return a ``Settings`` with safe test defaults."""
     monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-real")
+    # Test-only wildcard policy is isolated in tmp_path; production policy remains
+    # explicit per server/tool and default-deny.
+    (tmp_path / "security.json").write_text(
+        json.dumps({"version": 1, "tools": {}, "granted_permissions": []}),
+        encoding="utf-8",
+    )
+    (tmp_path / "policies.json").write_text(
+        json.dumps({"version": 1, "default": "deny", "rules": [
+            {"id": "test-vitaos", "server": "vitaos", "tool": "*", "allow": True,
+             "permissions": [], "max_risk": "high", "max_sensitivity": "personal",
+             "operation_types": ["read", "write", "delete", "communicate", "execute"]},
+            {"id": "test-pc", "server": "pc", "tool": "*", "allow": True,
+             "permissions": [], "max_risk": "high", "max_sensitivity": "personal",
+             "operation_types": ["read", "write", "delete", "communicate", "execute"]}
+        ]}),
+        encoding="utf-8",
+    )
     return Settings(
         _env_file=None,  # never read the real .env
         mcp_servers_file=tmp_path / "servers.json",  # absent -> vitaos fallback

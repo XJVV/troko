@@ -12,7 +12,46 @@
       "venv": "../mcp-pc-control/.venv/bin/python",
       "module": "mcp_pc_control.server",
       "cwd": "../mcp-pc-control",
-      "src": "../mcp-pc-control/src"
+      "src": "../mcp-pc-control/src",
+      "env_allowlist": [
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_RUNTIME_DIR",
+        "XDG_DATA_HOME",
+        "XDG_DATA_DIRS",
+        "XAUTHORITY"
+      ]
+    },
+    {
+      "name": "browser",
+      "venv": "../mcp-browser/.venv/bin/python",
+      "module": "mcp_browser.server",
+      "cwd": "../mcp-browser",
+      "src": "../mcp-browser/src",
+      "enabled": false,
+      "env": {
+        "TROKO_BROWSER_CONFIG": "browser.json"
+      }
+    },
+    {
+      "name": "integrations",
+      "venv": "../mcp-integrations/.venv/bin/python",
+      "module": "mcp_integrations.server",
+      "cwd": "../mcp-integrations",
+      "src": "../mcp-integrations/src",
+      "enabled": false,
+      "env": {
+        "GOOGLE_ACCESS_TOKEN": "${GOOGLE_ACCESS_TOKEN?}",
+        "GOOGLE_CLIENT_ID": "${GOOGLE_CLIENT_ID?}",
+        "GOOGLE_CLIENT_SECRET": "${GOOGLE_CLIENT_SECRET?}",
+        "GOOGLE_REFRESH_TOKEN": "${GOOGLE_REFRESH_TOKEN?}",
+        "WHATSAPP_ACCESS_TOKEN": "${WHATSAPP_ACCESS_TOKEN?}",
+        "WHATSAPP_PHONE_NUMBER_ID": "${WHATSAPP_PHONE_NUMBER_ID?}",
+        "WHATSAPP_BUSINESS_ACCOUNT_ID": "${WHATSAPP_BUSINESS_ACCOUNT_ID?}",
+        "WHATSAPP_GRAPH_VERSION": "${WHATSAPP_GRAPH_VERSION?}",
+        "WHATSAPP_WEBHOOK_DB": "${WHATSAPP_WEBHOOK_DB?}"
+      }
     }
   ]
 }

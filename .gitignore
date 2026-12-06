@@ -23,3 +23,12 @@ VitaOS/
 
 # Bóveda personal de Obsidian
 VitaOS/
+
+# Browser downloads and local runtime databases
+*.sqlite3
+*.sqlite3-*
+**/browser-downloads/
+**/.playwright/
+
+# Local, untracked security permission grants
+troko-agent/security.local.json

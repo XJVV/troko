@@ -12,6 +12,7 @@ from typing import Any
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from dotenv import dotenv_values
 
 from troko_agent.config import Settings
 
@@ -27,6 +28,8 @@ def _get_value(obj: Any, *names: str, default: Any = None) -> Any:
 async def export_catalog(output: Path) -> None:
     settings = Settings()
     servers = [server for server in settings.load_mcp_servers() if server.enabled]
+    env_file = Path(os.path.abspath(settings.mcp_servers_file)).parent / ".env"
+    dotenv = dotenv_values(env_file) if env_file.is_file() else {}
 
     catalog: dict[str, Any] = {
         "version": 1,
@@ -36,10 +39,29 @@ async def export_catalog(output: Path) -> None:
     for cfg in servers:
         print(f"Discovering tools: {cfg.name}")
 
-        env = os.environ.copy()
+        # Match runtime isolation: only a small base environment plus explicitly
+        # declared server variables are inherited by the MCP subprocess.
+        env = {key: os.environ[key] for key in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT") if key in os.environ}
+        env["PYTHONUNBUFFERED"] = "1"
+        for variable in cfg.env_allowlist:
+            if variable in os.environ:
+                env[variable] = os.environ[variable]
         if cfg.src is not None:
             env["PYTHONPATH"] = os.path.abspath(cfg.src)
-        env.update(cfg.env)
+        for key, configured in cfg.env.items():
+            if configured.startswith("${") and configured.endswith("}"):
+                variable = configured[2:-1]
+                optional = variable.endswith("?")
+                variable = variable[:-1] if optional else variable
+                value = os.environ.get(variable)
+                if value is None:
+                    value = dotenv.get(variable)
+                if value is None and not optional:
+                    raise RuntimeError(f"Missing required environment variable {variable} for {cfg.name}")
+                if value is not None:
+                    env[key] = value
+            else:
+                env[key] = configured
 
         params = StdioServerParameters(
             command=os.path.abspath(cfg.venv),

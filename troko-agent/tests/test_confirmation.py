@@ -429,3 +429,18 @@ async def test_expired_confirmation_never_executes_even_if_user_says_yes(agent, 
     bridge.call_tool.assert_not_awaited()
     assert agent.pending_actions == []
     assert agent.state == AgentState.IDLE
+
+@pytest.mark.asyncio
+async def test_confirmation_is_invalidated_if_held_arguments_change(agent, bridge) -> None:
+    resolver = TestDeterministicResolution()
+    await resolver.hold(agent)
+    pending = agent.state_machine.pending
+    assert pending is not None
+    action_id = pending.action_id
+    pending.calls[0].args["path"] = "~/different.txt"
+
+    reply = await agent.resolve_confirmation(action_id, "approve")
+
+    assert "dejó de ser válida" in reply
+    bridge.call_tool.assert_not_awaited()
+    assert agent.state_machine.pending is None

@@ -232,13 +232,16 @@ class TestShippedServersJson:
         shipped = Path(__file__).resolve().parent.parent / "servers.json"
         sample_settings.mcp_servers_file = shipped
 
-        vitaos, pc = sample_settings.load_mcp_servers()
+        servers = {server.name: server for server in sample_settings.load_mcp_servers()}
 
-        assert (vitaos.name, pc.name) == ("vitaos", "pc")
+        assert {"vitaos", "pc", "browser", "integrations"} <= servers.keys()
+        pc = servers["pc"]
         assert pc.module == "mcp_pc_control.server"
         assert pc.venv == shipped.parent.parent / "mcp-pc-control/.venv/bin/python"
         assert pc.cwd == shipped.parent.parent / "mcp-pc-control"
         assert pc.enabled is True
+        assert servers["browser"].enabled is False
+        assert servers["integrations"].enabled is False
 
 
 class TestSystemPromptForPcControl:
@@ -289,3 +292,15 @@ class TestSystemPromptForPcControl:
         assert sample_settings.max_tool_iterations == 12
         assert sample_settings.groq_tpm_limit == 7500
         assert sample_settings.listen_timeout_seconds == 10.0
+
+
+def test_mcp_server_env_rejects_inline_secret_values(tmp_path):
+    from troko_agent.config import MCPServerConfig
+    import pytest
+    with pytest.raises(ValueError, match="must reference an external environment variable"):
+        MCPServerConfig(name="integrations", venv=tmp_path / "python", module="m", cwd=tmp_path, env={"API_TOKEN": "hard-coded-secret"})
+
+def test_mcp_server_env_accepts_external_secret_reference(tmp_path):
+    from troko_agent.config import MCPServerConfig
+    server = MCPServerConfig(name="integrations", venv=tmp_path / "python", module="m", cwd=tmp_path, env={"API_TOKEN": "${TOKEN?}"})
+    assert server.env["API_TOKEN"] == "${TOKEN?}"

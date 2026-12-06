@@ -1,0 +1,10 @@
+{
+  "browser": {
+    "headless": true,
+    "timeout_ms": 20000,
+    "max_download_bytes": 20000000,
+    "download_dir": "~/.local/share/troko/browser-downloads",
+    "allow_private_networks": false,
+    "max_sessions": 5
+  }
+}

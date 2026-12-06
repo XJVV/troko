@@ -16,9 +16,12 @@ from typing import TYPE_CHECKING, Any
 from google.genai import types
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from dotenv import dotenv_values
 
 from troko_agent.core.events import EventBus, ToolEvent
+from troko_agent.security import AuditEngine, ConfirmationEngine, PolicyDocument, PolicyEngine, SecurityConfig, ToolSecurityMetadata, redact_arguments, redact_text
+from troko_agent.operations import OperationState, SQLiteOperationJournal
 
 if TYPE_CHECKING:
     from troko_agent.config import MCPServerConfig, Settings
@@ -76,6 +79,7 @@ class ToolSpec(BaseModel):
     description: str = ""
     parameters_schema: dict[str, Any] | None = None
     requires_confirmation: bool = False
+    security: ToolSecurityMetadata = Field(default_factory=ToolSecurityMetadata)
 
 
 class ToolExecutionResult(BaseModel):
@@ -85,6 +89,7 @@ class ToolExecutionResult(BaseModel):
     server: str
     output: str
     is_error: bool = False
+    outcome_uncertain: bool = False
 
 
 def _is_destructive(tool: Any) -> bool:
@@ -157,6 +162,17 @@ class ToolRegistry:
         self._locks: dict[str, asyncio.Lock] = {name: asyncio.Lock() for name in enabled_servers}
         self.failed_servers: dict[str, str] = {}
 
+        # Local policy is authoritative; MCP annotations/catalog metadata cannot grant access.
+        project_root = Path(__file__).resolve().parents[3]
+        configured_base = Path(os.path.abspath(settings.mcp_servers_file)).parent
+        config_base = configured_base if (configured_base / "security.json").is_file() else project_root
+        self._security_config = SecurityConfig.load(config_base / "security.json", local_path=config_base / "security.local.json")
+        self._policy = PolicyEngine(PolicyDocument.load(config_base / "policies.json"))
+        self._operation_journal = SQLiteOperationJournal(settings.agent_db_path)
+        self._audit = AuditEngine(settings.agent_db_path)
+        env_file = configured_base / ".env"
+        self._dotenv_values = dotenv_values(env_file) if env_file.is_file() else {}
+
     @property
     def specs(self) -> dict[str, ToolSpec]:
         return dict(self._specs)
@@ -175,8 +191,55 @@ class ToolRegistry:
         plain = "".join(c for c in norm if not unicodedata.combining(c))
         return set(re.findall(r"[a-z0-9]+", plain))
 
+    def is_authorized(self, name: str) -> bool:
+        """Return whether local policy currently authorizes this tool and its permissions."""
+        spec = self._specs.get(normalize_tool_name(name))
+        if spec is None:
+            return False
+        decision = self._policy.authorize(
+            spec.server_name, spec.original_name, spec.security,
+            granted_permissions=self._security_config.granted_permissions,
+        )
+        return decision.allowed
+
+    def stage_operation(self, name: str, arguments: dict[str, Any]) -> str | None:
+        """Persist a high-risk operation before asking the user to approve it."""
+        normalized = normalize_tool_name(name)
+        route = self._routes.get(normalized)
+        spec = self._specs.get(normalized)
+        if route is None or spec is None or not spec.requires_confirmation or not self.is_authorized(normalized):
+            return None
+        server_name, _ = route
+        safe_arguments = redact_arguments(arguments, spec.security.sensitivity)
+        operation = self._operation_journal.create(
+            server=server_name,
+            tool=spec.original_name,
+            arguments=arguments,
+            stored_arguments=safe_arguments,
+        )
+        self._operation_journal.transition(operation.operation_id, OperationState.AUTHORIZED)
+        self._operation_journal.transition(operation.operation_id, OperationState.PENDING_CONFIRMATION)
+        self._audit.record("confirmation_staged", operation_id=operation.operation_id,
+                           details={"server": server_name, "tool": spec.original_name, "arguments": safe_arguments})
+        return operation.operation_id
+
+    def attach_confirmation(self, operation_id: str, confirmation_id: str) -> None:
+        self._operation_journal.set_confirmation_id(operation_id, confirmation_id)
+
+    def cancel_operation(self, operation_id: str, *, reason: str = "cancelled") -> bool:
+        try:
+            operation = self._operation_journal.get(operation_id)
+            if operation.state != OperationState.PENDING_CONFIRMATION:
+                return False
+            self._operation_journal.transition(operation_id, OperationState.CANCELLED, error=reason)
+            self._audit.record("operation_cancelled", operation_id=operation_id, details={"reason": reason})
+            return True
+        except Exception:
+            logger.warning("Could not cancel staged operation %s", operation_id, exc_info=True)
+            return False
+
     def search_tools(self, query: str, *, limit: int = 6) -> list[ToolSpec]:
-        """Find tools using lexical matching and Spanish-English synonyms."""
+        """Find authorized tools using lexical matching and Spanish-English synonyms."""
         if limit <= 0 or not self._specs:
             return []
         stop = {
@@ -193,6 +256,8 @@ class ToolRegistry:
             expanded_terms.update(_SEARCH_SYNONYMS.get(term, set()))
         ranked: list[tuple[int, int, ToolSpec]] = []
         for pos, spec in enumerate(self._specs.values()):
+            if not self.is_authorized(spec.exposed_name):
+                continue
             name_tokens = self._search_tokens(spec.exposed_name)
             server_tokens = self._search_tokens(spec.server_name)
             description_tokens = self._search_tokens(spec.description)
@@ -209,12 +274,17 @@ class ToolRegistry:
     def tool_view(self, names: set[str] | list[str] | tuple[str, ...], *, include_discovery: bool = True) -> "ToolRegistryView":
         allowed = {normalize_tool_name(name) for name in names}
         allowed.intersection_update(self._specs)
+        allowed = {name for name in allowed if self.is_authorized(name)}
         return ToolRegistryView(self, allowed, include_discovery=include_discovery)
 
     # ── lifecycle ───────────────────────────────────────────────────────
 
     async def connect(self) -> list[types.Tool]:
         """Load and validate static catalog specs without starting MCP servers."""
+        recovered = self._operation_journal.recover_after_restart()
+        for operation in recovered:
+            self._audit.record("operation_recovered", operation_id=operation.operation_id,
+                               details={"state": operation.state.value, "error": operation.error})
         if self._connections:
             await self.close()
 
@@ -258,10 +328,36 @@ class ToolRegistry:
 
     async def _open(self, cfg: MCPServerConfig) -> _Connection:
         """Start one server subprocess and initialise its MCP session."""
-        env = os.environ.copy()
+        # MCP subprocesses receive a deliberately small environment. In particular,
+        # provider/API credentials from the Agent process are never inherited wholesale.
+        env: dict[str, str] = {}
+        for key in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT"):
+            value = os.environ.get(key)
+            if value:
+                env[key] = value
+        env["PYTHONUNBUFFERED"] = "1"
+        for variable in cfg.env_allowlist:
+            value = os.environ.get(variable)
+            if value is not None:
+                env[variable] = value
         if cfg.src is not None:
             env["PYTHONPATH"] = os.path.abspath(cfg.src)
-        env.update(cfg.env)
+        for key, configured in cfg.env.items():
+            if configured.startswith("${") and configured.endswith("}"):
+                variable = configured[2:-1]
+                optional = variable.endswith("?")
+                variable = variable[:-1] if optional else variable
+                if not variable or not variable.replace("_", "").isalnum():
+                    raise RuntimeError(f"Referencia de entorno inválida para {cfg.name}.{key}")
+                value = os.environ.get(variable)
+                if value is None:
+                    value = self._dotenv_values.get(variable)
+                if value is None and not optional:
+                    raise RuntimeError(f"Falta la variable de entorno requerida {variable} para {cfg.name}")
+                if value is not None:
+                    env[key] = value
+            else:
+                env[key] = configured
 
         params = StdioServerParameters(
             command=os.path.abspath(cfg.venv),
@@ -315,11 +411,12 @@ class ToolRegistry:
                 server_name=conn.config.name,
                 description=(getattr(tool, "description", None) or "").strip(),
                 parameters_schema=normalized_schema,
-                requires_confirmation=destructive,
+                requires_confirmation=(destructive or bool((self._security_config.for_tool(conn.config.name, original) or ToolSecurityMetadata()).requires_confirmation)),
+                security=(self._security_config.for_tool(conn.config.name, original) or ToolSecurityMetadata()),
             )
             self._routes[exposed] = (conn.config.name, original)
             self._specs[exposed] = spec
-            if destructive:
+            if spec.requires_confirmation:
                 self._confirm.add(exposed)
             registered.append(spec)
         return registered
@@ -417,7 +514,8 @@ class ToolRegistry:
                     parameters_schema=self._normalize_object_schema(
                         tool["input_schema"]
                     ),
-                    requires_confirmation=tool["destructive_hint"],
+                    requires_confirmation=(tool["destructive_hint"] or bool((self._security_config.for_tool(server_name, original) or ToolSecurityMetadata()).requires_confirmation)),
+                    security=(self._security_config.for_tool(server_name, original) or ToolSecurityMetadata()),
                 )
 
                 routes[exposed] = (server_name, original)
@@ -471,6 +569,34 @@ class ToolRegistry:
                 raise RuntimeError(f"El schema de {cfg.name}.{original} no coincide con el catálogo.")
             if _is_destructive(live_tool) != cat["destructive_hint"]:
                 raise RuntimeError(f"El destructiveHint de {cfg.name}.{original} no coincide con el catálogo.")
+
+    def _event_summary(self, name: str, output: str) -> str:
+        spec = self._specs.get(normalize_tool_name(name))
+        if spec and spec.security.sensitivity.value != "public":
+            return "[ERROR] detalles omitidos por política de sensibilidad" if output.startswith("[ERROR]") else "[contenido omitido por política de sensibilidad]"
+        return _summarize_output(redact_text(output))
+
+    def redact_tool_arguments(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        spec = self._specs.get(normalize_tool_name(name))
+        sensitivity = spec.security.sensitivity if spec else "personal"
+        return redact_arguments(arguments, sensitivity)
+
+    def audit_event(self, event: str, *, details: dict[str, Any] | None = None) -> str:
+        """Write a redacted Agent-level security event to the durable audit trail."""
+        safe_details = dict(details or {})
+        tool_name = safe_details.get("tool")
+        if isinstance(tool_name, str):
+            spec = self._specs.get(normalize_tool_name(tool_name))
+            if spec and "arguments" in safe_details:
+                safe_details["arguments"] = redact_arguments(safe_details["arguments"], spec.security.sensitivity)
+        calls = safe_details.get("calls")
+        if isinstance(calls, list):
+            for call in calls:
+                if isinstance(call, dict) and isinstance(call.get("tool"), str):
+                    spec = self._specs.get(normalize_tool_name(call["tool"]))
+                    if spec and "arguments" in call:
+                        call["arguments"] = redact_arguments(call["arguments"], spec.security.sensitivity)
+        return self._audit.record(event, details=safe_details)
 
     def requires_confirmation(self, name: str) -> bool:
         return normalize_tool_name(name) in self._confirm
@@ -598,7 +724,8 @@ class ToolRegistry:
         return self._schema_to_gemini(normalized)
 
     def to_google_tools(self, *, names: set[str] | None = None, include_discovery: bool = False) -> list[types.Tool]:
-        selected = [s for n, s in self._specs.items() if names is None or n in names]
+        selected = [s for n, s in self._specs.items()
+                    if (names is None or n in names) and self.is_authorized(n)]
         if not selected and not include_discovery:
             return []
         declarations = [
@@ -657,7 +784,7 @@ class ToolRegistry:
         selected = [
             spec
             for name, spec in self._specs.items()
-            if names is None or name in names
+            if (names is None or name in names) and self.is_authorized(name)
         ]
 
         for spec in selected:
@@ -726,7 +853,110 @@ class ToolRegistry:
                 )
         return text
 
+    @staticmethod
+    def _outcome_uncertain(result: ToolExecutionResult) -> bool:
+        if result.outcome_uncertain:
+            return True
+        try:
+            payload = json.loads(result.output)
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(payload, dict):
+            return False
+        return bool(payload.get("outcome_uncertain")) or payload.get("error_code") == "outcome_uncertain"
+
     async def execute_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        *,
+        confirmed: bool = False,
+        operation_id: str | None = None,
+        confirmation_id: str | None = None,
+        cleanup: bool = False,
+    ) -> ToolExecutionResult:
+        """Authorize, journal, then invoke an MCP tool; default policy is deny."""
+        normalized_name = normalize_tool_name(name)
+        route = self._routes.get(normalized_name)
+        spec = self._specs.get(normalized_name)
+        if route is None and spec is None:
+            return ToolExecutionResult(
+                tool=normalized_name,
+                server="",
+                output="[ERROR] Herramienta no registrada. Ejecución denegada.",
+                is_error=True,
+            )
+        if route is None or spec is None:
+            return ToolExecutionResult(tool=normalized_name, server="", output="[ERROR] La ruta de la herramienta no tiene metadata de seguridad.", is_error=True)
+        server_name, _ = route
+        if spec.requires_confirmation and not confirmed:
+            self.audit_event("confirmation_required", details={"tool": normalized_name, "arguments": arguments})
+            message = "[ERROR] Esta operación requiere confirmación explícita del usuario."
+            await self._bus.publish(ToolEvent(tool=normalized_name, server=server_name, status="error", summary=message))
+            return ToolExecutionResult(tool=normalized_name, server=server_name, output=message, is_error=True)
+        if spec.requires_confirmation and confirmed and not operation_id and not (cleanup and spec.security.cleanup_only):
+            message = "[ERROR] La confirmación no está vinculada a una operación pendiente."
+            return ToolExecutionResult(tool=normalized_name, server=server_name, output=message, is_error=True)
+        if cleanup and not spec.security.cleanup_only:
+            message = "[ERROR] Esta herramienta no está autorizada como limpieza de una operación pendiente."
+            return ToolExecutionResult(tool=normalized_name, server=server_name, output=message, is_error=True)
+        decision = self._policy.authorize(server_name, spec.original_name, spec.security,
+                                          granted_permissions=self._security_config.granted_permissions)
+        if not decision.allowed:
+            if operation_id:
+                try: self._operation_journal.transition(operation_id, OperationState.FAILED, error=decision.reason)
+                except Exception: pass
+            message = f"[ERROR] Operación denegada por política local: {decision.reason}."
+            self._audit.record("operation_denied", operation_id=operation_id,
+                               details={"server": server_name, "tool": spec.original_name, "reason": decision.reason, "policy": decision.matched_policy})
+            await self._bus.publish(ToolEvent(tool=normalized_name, server=server_name, status="error", summary=message))
+            return ToolExecutionResult(tool=normalized_name, server=server_name, output=message, is_error=True)
+
+        safe_arguments = redact_arguments(arguments, spec.security.sensitivity)
+        if operation_id:
+            operation = self._operation_journal.get(operation_id)
+            if (operation.server != server_name or operation.tool != spec.original_name
+                    or operation.arguments_hash != ConfirmationEngine.digest(arguments)
+                    or operation.state != OperationState.PENDING_CONFIRMATION
+                    or not confirmation_id or operation.confirmation_id != confirmation_id):
+                message = "[ERROR] La confirmación no coincide con la operación pendiente."
+                self.cancel_operation(operation_id, reason="confirmation_mismatch")
+                return ToolExecutionResult(tool=normalized_name, server=server_name, output=message, is_error=True)
+            self._operation_journal.transition(operation_id, OperationState.READY)
+            operation_ref = operation_id
+        else:
+            operation = self._operation_journal.create(server=server_name, tool=spec.original_name, arguments=safe_arguments)
+            operation_ref = operation.operation_id
+            self._audit.record("operation_created", operation_id=operation_ref,
+                               details={"server": server_name, "tool": spec.original_name, "arguments": safe_arguments})
+            self._operation_journal.transition(operation_ref, OperationState.AUTHORIZED)
+            self._operation_journal.transition(operation_ref, OperationState.READY)
+        self._operation_journal.transition(operation_ref, OperationState.RUNNING)
+        self._audit.record("operation_started", operation_id=operation_ref)
+        dispatch_arguments = dict(arguments)
+        properties = (spec.parameters_schema or {}).get("properties", {})
+        if (confirmed or cleanup) and "confirmed" in properties:
+            dispatch_arguments["confirmed"] = True
+        try:
+            result = await self._execute_tool_unjournaled(normalized_name, dispatch_arguments)
+            target = (
+                OperationState.UNCERTAIN if self._outcome_uncertain(result)
+                else OperationState.FAILED if result.is_error
+                else OperationState.SUCCEEDED
+            )
+            stored_output = result.output[:4000] if spec.security.sensitivity.value == "public" else "[REDACTED]"
+            self._operation_journal.transition(operation_ref, target, result={"is_error": result.is_error, "output": stored_output})
+            self._audit.record("operation_finished", operation_id=operation_ref,
+                               details={"state": target.value, "is_error": result.is_error})
+            return result
+        except BaseException as exc:
+            target = OperationState.UNCERTAIN if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)) else OperationState.FAILED
+            self._operation_journal.transition(operation_ref, target, error=type(exc).__name__)
+            self._audit.record("operation_interrupted", operation_id=operation_ref,
+                               details={"state": target.value, "error_type": type(exc).__name__})
+            raise
+
+    async def _execute_tool_unjournaled(
         self,
         name: str,
         arguments: dict[str, Any],
@@ -745,12 +975,13 @@ class ToolRegistry:
             )
 
         server_name, original_name = route
+        spec = self._specs.get(normalized_name)
         await self._bus.publish(
             ToolEvent(
                 tool=normalized_name,
                 server=server_name,
                 status="running",
-                summary=_summarize_output(json.dumps(arguments, ensure_ascii=False)),
+                summary=_summarize_output(json.dumps(self.redact_tool_arguments(normalized_name, arguments), ensure_ascii=False)),
             )
         )
 
@@ -769,7 +1000,7 @@ class ToolRegistry:
                     tool=normalized_name,
                     server=server_name,
                     status="error",
-                    summary=_summarize_output(out),
+                    summary=self._event_summary(normalized_name, out),
                 )
             )
             return ToolExecutionResult(
@@ -780,9 +1011,10 @@ class ToolRegistry:
             )
 
         try:
-            result = await conn.session.call_tool(
-                original_name,
-                arguments,
+            timeout_seconds = spec.security.timeout_seconds if spec else 30.0
+            result = await asyncio.wait_for(
+                conn.session.call_tool(original_name, arguments),
+                timeout=timeout_seconds,
             )
 
             texts = [
@@ -808,7 +1040,7 @@ class ToolRegistry:
                         tool=normalized_name,
                         server=server_name,
                         status="error",
-                        summary=_summarize_output(out),
+                        summary=self._event_summary(normalized_name, out),
                     )
                 )
                 return ToolExecutionResult(
@@ -823,7 +1055,7 @@ class ToolRegistry:
                     tool=normalized_name,
                     server=server_name,
                     status="error" if is_err else "ok",
-                    summary=_summarize_output(body),
+                    summary=self._event_summary(normalized_name, body),
                 )
             )
             return ToolExecutionResult(
@@ -843,7 +1075,7 @@ class ToolRegistry:
                     tool=normalized_name,
                     server=server_name,
                     status="error",
-                    summary=_summarize_output(out),
+                    summary=self._event_summary(normalized_name, out),
                 )
             )
             return ToolExecutionResult(
@@ -851,12 +1083,23 @@ class ToolRegistry:
                 server=server_name,
                 output=out,
                 is_error=True,
+                outcome_uncertain=True,
             )
 
-    async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
+    async def call_tool(self, name: str, arguments: dict[str, Any], *, confirmed: bool = False,
+                        operation_id: str | None = None, confirmation_id: str | None = None,
+                        cleanup: bool = False) -> str:
         """Convenience wrapper returning just the tool output string."""
-        res = await self.execute_tool(name, arguments)
+        res = await self.execute_tool(name, arguments, confirmed=confirmed,
+                                      operation_id=operation_id, confirmation_id=confirmation_id, cleanup=cleanup)
         return res.output
+
+    async def call_tool_confirmed(self, name: str, arguments: dict[str, Any], *,
+                                  operation_id: str | None = None, confirmation_id: str | None = None,
+                                  cleanup: bool = False) -> str:
+        """Execute a call already approved by the Agent confirmation state machine."""
+        return await self.call_tool(name, arguments, confirmed=True,
+                                    operation_id=operation_id, confirmation_id=confirmation_id, cleanup=cleanup)
 
 
 class ToolRegistryView:
