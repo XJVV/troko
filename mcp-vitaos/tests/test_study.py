@@ -14,6 +14,7 @@ from mcp_vitaos.models.study import (
     ConfirmStudyRecordInput,
     DiscardStudyRecordInput,
     StudyRecordInput,
+    StudyRecordsListInput,
     StudySessionInput,
 )
 from mcp_vitaos.obsidian_client import ObsidianClient
@@ -22,6 +23,7 @@ from mcp_vitaos.tools.study import (
     cleanup_stale_records,
     confirm_study_record,
     discard_study_record,
+    list_study_records,
     save_study_record,
     start_study_session,
 )
@@ -340,3 +342,49 @@ async def test_save_study_record_never_overwrites_an_existing_same_day_draft(
     second_content = Path(second.staging_path).read_text(encoding="utf-8")
     assert "Primer borrador" in first_content
     assert "Segundo borrador" in second_content
+
+
+@pytest.mark.asyncio
+async def test_list_study_records_filters_and_aggregates(
+    mock_client: tuple[ObsidianClient, respx.MockRouter],
+) -> None:
+    client, respx_mock = mock_client
+    _active_sessions.clear()
+    respx_mock.get("/vault/04%20Estudios/").mock(
+        return_value=httpx.Response(200, json={"files": ["C1/"]})
+    )
+    respx_mock.get("/vault/04%20Estudios/C1/").mock(
+        return_value=httpx.Response(
+            200,
+            json={"files": ["Record - 2026-12-01.md", "Record - 2026-12-02.md"]},
+        )
+    )
+    rec1 = quote("04 Estudios/C1/Record - 2026-12-01.md", safe="/")
+    rec2 = quote("04 Estudios/C1/Record - 2026-12-02.md", safe="/")
+    respx_mock.get(f"/vault/{rec1}").mock(
+        return_value=httpx.Response(
+            200,
+            text=(
+                "---\ntype: study-record\ndate: 2026-12-01\n"
+                "study: Ing Sistemas\nperiod: C1\nsubject: Álgebra Superior\n"
+                "hours: 2.0\ndifficulty: 6\nperformance: 85\n---\n"
+            ),
+        )
+    )
+    respx_mock.get(f"/vault/{rec2}").mock(
+        return_value=httpx.Response(
+            200,
+            text=(
+                "---\ntype: study-record\ndate: 2026-12-02\n"
+                "study: Curso\nperiod: C1\nsubject: Física\n"
+                "hours: 1.5\ndifficulty: 8\nperformance: 90\n---\n"
+            ),
+        )
+    )
+
+    res = await list_study_records(StudyRecordsListInput(subject="Algebra"), client)
+    assert res.count == 1
+    assert res.total_hours == 2.0
+    assert res.avg_difficulty == 6.0
+    assert res.avg_performance == 85.0
+    assert res.records[0].subject == "Álgebra Superior"

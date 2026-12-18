@@ -275,6 +275,28 @@ class AgentStateMachine:
             return
         self._pending.targets = _extract_targets(self._pending.calls)
 
+    def replace_pending_calls(
+        self,
+        calls: list[PendingToolCall],
+        *,
+        risk_level: Literal["low", "medium", "high"] | None = None,
+    ) -> PendingAction | None:
+        """Update pending batch in-place with a fresh action_id and arguments_digest."""
+        if not calls:
+            self._pending = None
+            return None
+        resolved_risk = risk_level or (self._pending.risk_level if self._pending else "medium")
+        self._pending = PendingAction(
+            calls=list(calls[:MAX_PENDING_CALLS]),
+            risk_level=resolved_risk,
+            targets=_extract_targets(calls[:MAX_PENDING_CALLS]),
+            created_at=self._clock(),
+        )
+        self._pending.arguments_digest = ConfirmationEngine.digest(
+            {"calls": [call.model_dump(mode="json") for call in self._pending.calls]}
+        )
+        return self._pending
+
     async def finalize_pending_prompt(self, prompt_text: str) -> PendingAction | None:
         """Enter ``AWAITING_CONFIRMATION`` and emit ``ConfirmationRequestEvent``."""
         if not self.has_pending or self._pending is None:

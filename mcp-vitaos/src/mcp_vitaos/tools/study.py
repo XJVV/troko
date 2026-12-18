@@ -1,4 +1,5 @@
 import stat
+import unicodedata
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,9 @@ from mcp_vitaos.models.study import (
     StudyRecordDiscarded,
     StudyRecordDraft,
     StudyRecordInput,
+    StudyRecordsListInput,
+    StudyRecordsListResult,
+    StudyRecordSummary,
     StudySessionInput,
     StudySessionResult,
 )
@@ -360,4 +364,101 @@ async def discard_study_record(
     return StudyRecordDiscarded(
         staging_path=str(staged_path),
         status="discarded",
+    )
+
+
+def _fold_text(value: str) -> str:
+    norm = unicodedata.normalize("NFKD", value)
+    return "".join(c for c in norm if not unicodedata.combining(c)).casefold().strip()
+
+
+async def list_study_records(
+    input: StudyRecordsListInput,
+    client: ObsidianClient,
+) -> StudyRecordsListResult:
+    """List study records in 04 Estudios/ with optional subject, period, or study filters."""
+    record_paths: list[str] = []
+
+    async def _walk(folder: str, depth: int) -> None:
+        if depth > 5:
+            return
+        try:
+            items = await client.list_directory(folder)
+        except ObsidianAPIError:
+            return
+        for item in sorted(items, key=lambda e: str(e.get("name", "")).casefold()):
+            name = str(item.get("name", "")).strip("/")
+            if not name or name.startswith("."):
+                continue
+            rel = f"{folder}/{name}"
+            if item.get("type") == "folder":
+                await _walk(rel, depth + 1)
+            elif name.endswith(".md") and name.startswith("Record -"):
+                record_paths.append(rel)
+
+    await _walk("04 Estudios", 1)
+
+    wanted_subject = _fold_text(input.subject) if input.subject else ""
+    wanted_period = _fold_text(input.period) if input.period else ""
+    wanted_study = _fold_text(input.study) if input.study else ""
+
+    matched: list[StudyRecordSummary] = []
+    for path in record_paths:
+        try:
+            raw = await client.read_file(path)
+        except ObsidianAPIError:
+            continue
+        fm, _ = parse_frontmatter(raw)
+        if not isinstance(fm, dict) or fm.get("type") not in (None, "study-record"):
+            if fm.get("type") != "study-record":
+                continue
+        study_val = str(fm.get("study", ""))
+        period_val = str(fm.get("period", ""))
+        subject_val = str(fm.get("subject", ""))
+        if wanted_subject and wanted_subject not in _fold_text(subject_val):
+            continue
+        if wanted_period and wanted_period != _fold_text(period_val):
+            continue
+        if wanted_study and wanted_study not in _fold_text(study_val):
+            continue
+        try:
+            hours_val = float(fm.get("hours", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            hours_val = 0.0
+        try:
+            diff_val = int(fm["difficulty"]) if fm.get("difficulty") is not None else None
+        except (TypeError, ValueError):
+            diff_val = None
+        try:
+            perf_val = int(fm["performance"]) if fm.get("performance") is not None else None
+        except (TypeError, ValueError):
+            perf_val = None
+        matched.append(
+            StudyRecordSummary(
+                path=path,
+                date=str(fm.get("date", "")),
+                study=study_val,
+                period=period_val,
+                subject=subject_val,
+                hours=hours_val,
+                difficulty=diff_val,
+                performance=perf_val,
+            )
+        )
+
+    matched.sort(key=lambda r: (r.date, r.path), reverse=True)
+    limited = matched[: input.limit]
+    total_hours = round(sum(r.hours for r in matched), 2)
+    diffs = [r.difficulty for r in matched if r.difficulty is not None]
+    perfs = [r.performance for r in matched if r.performance is not None]
+    avg_diff = round(sum(diffs) / len(diffs), 2) if diffs else None
+    avg_perf = round(sum(perfs) / len(perfs), 2) if perfs else None
+
+    return StudyRecordsListResult(
+        count=len(matched),
+        total_hours=total_hours,
+        avg_difficulty=avg_diff,
+        avg_performance=avg_perf,
+        active_sessions=list(_active_sessions.values()),
+        records=limited,
     )

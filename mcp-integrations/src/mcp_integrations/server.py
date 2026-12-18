@@ -1,9 +1,12 @@
 """Official Google Calendar and WhatsApp Cloud API tools."""
 from __future__ import annotations
-import json, os, sqlite3
-from contextlib import asynccontextmanager
-from typing import AsyncIterator
+import json
+import os
+import sqlite3
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
+from typing import AsyncIterator
+
 from fastmcp import FastMCP
 from .provider_registry import ProviderRegistry
 
@@ -64,7 +67,7 @@ async def whatsapp_get_message_status(message_id:str)->str:
     """Read the latest delivery status captured from the official WhatsApp webhook."""
     db_path=Path(os.environ.get("WHATSAPP_WEBHOOK_DB","~/.local/state/troko/whatsapp-webhooks.sqlite3")).expanduser()
     if not db_path.is_file(): return _out({"ok":False,"error":"Webhook event store is not available","error_code":"webhook_store_missing"})
-    with sqlite3.connect(db_path) as db:
+    with closing(sqlite3.connect(db_path, timeout=5)) as db:
         rows=db.execute("SELECT payload_json FROM webhook_events WHERE payload_json LIKE ? ORDER BY received_at DESC LIMIT 100",(f"%{message_id}%",)).fetchall()
     for (raw,) in rows:
         try: payload=json.loads(raw)

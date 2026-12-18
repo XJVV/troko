@@ -37,6 +37,7 @@ HARDWARE_ALLOWED_EVENTS: frozenset[str] = frozenset(
         "barge_in",
         "confirmation_request",
         "confirmation_response",
+        "error",
         "ping",
         "pong",
     }
@@ -50,6 +51,8 @@ GUI_ALLOWED_EVENTS: frozenset[str] = frozenset(
         "confirmation_request",
         "confirmation_response",
         "barge_in",
+        "error",
+        "history_snapshot",
         "ping",
         "pong",
     }
@@ -181,6 +184,11 @@ class UserTextMessage(BaseModel):
     text: str = Field(min_length=1)
 
 
+class GetHistoryMessage(BaseModel):
+    type: Literal["get_history"] = "get_history"
+    limit: int = Field(default=50, ge=1, le=200)
+
+
 InboundClientMessage = Union[
     HelloMessage,
     PingMessage,
@@ -188,6 +196,7 @@ InboundClientMessage = Union[
     ConfirmationResponseMessage,
     BargeInMessage,
     UserTextMessage,
+    GetHistoryMessage,
 ]
 
 _INBOUND_ADAPTER: TypeAdapter[InboundClientMessage] = TypeAdapter(InboundClientMessage)

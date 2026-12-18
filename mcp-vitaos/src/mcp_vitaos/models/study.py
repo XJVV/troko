@@ -54,3 +54,30 @@ class StudyRecordConfirmed(BaseModel):
     final_path: str
     filename: str
     status: Literal["confirmed"] = "confirmed"
+
+
+class StudyRecordsListInput(BaseModel):
+    subject: str | None = None
+    period: str | None = None
+    study: str | None = None
+    limit: int = Field(default=50, ge=1, le=200)
+
+
+class StudyRecordSummary(BaseModel):
+    path: str
+    date: str = ""
+    study: str = ""
+    period: str = ""
+    subject: str = ""
+    hours: float = 0.0
+    difficulty: int | None = None
+    performance: int | None = None
+
+
+class StudyRecordsListResult(BaseModel):
+    count: int
+    total_hours: float
+    avg_difficulty: float | None = None
+    avg_performance: float | None = None
+    active_sessions: list[StudySessionResult] = Field(default_factory=list)
+    records: list[StudyRecordSummary] = Field(default_factory=list)

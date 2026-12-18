@@ -122,6 +122,42 @@
       "timeout_seconds": 30,
       "cleanup_only": true
     },
+    "vitaos.list_projects": {
+      "capabilities": [
+        "vitaos.read"
+      ],
+      "operation_type": "read",
+      "risk_level": "low",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": false,
+      "idempotency": "safe",
+      "timeout_seconds": 30
+    },
+    "vitaos.list_study_records": {
+      "capabilities": [
+        "vitaos.read"
+      ],
+      "operation_type": "read",
+      "risk_level": "low",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": false,
+      "idempotency": "safe",
+      "timeout_seconds": 30
+    },
+    "vitaos.create_inbox_report": {
+      "capabilities": [
+        "vitaos.write"
+      ],
+      "operation_type": "write",
+      "risk_level": "medium",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": false,
+      "idempotency": "unsafe",
+      "timeout_seconds": 30
+    },
     "pc.open_target": {
       "capabilities": [
         "pc.execute"
@@ -290,6 +326,79 @@
       "requires_confirmation": true,
       "idempotency": "unsafe",
       "timeout_seconds": 30
+    },
+    "pc.window_control": {
+      "capabilities": [
+        "pc.execute"
+      ],
+      "operation_type": "execute",
+      "risk_level": "medium",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": false,
+      "idempotency": "unsafe",
+      "timeout_seconds": 30
+    },
+    "pc.propose_academic_migration": {
+      "capabilities": [
+        "pc.write"
+      ],
+      "operation_type": "write",
+      "risk_level": "medium",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": false,
+      "idempotency": "unsafe",
+      "timeout_seconds": 60
+    },
+    "pc.update_academic_migration": {
+      "capabilities": [
+        "pc.write"
+      ],
+      "operation_type": "write",
+      "risk_level": "medium",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": false,
+      "idempotency": "unsafe",
+      "timeout_seconds": 30
+    },
+    "pc.apply_academic_migration": {
+      "capabilities": [
+        "pc.write"
+      ],
+      "operation_type": "write",
+      "risk_level": "high",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": true,
+      "idempotency": "unsafe",
+      "timeout_seconds": 60
+    },
+    "pc.discard_academic_migration": {
+      "capabilities": [
+        "pc.delete"
+      ],
+      "operation_type": "delete",
+      "risk_level": "medium",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": false,
+      "idempotency": "unsafe",
+      "timeout_seconds": 30,
+      "cleanup_only": true
+    },
+    "pc.undo_academic_migration": {
+      "capabilities": [
+        "pc.write"
+      ],
+      "operation_type": "write",
+      "risk_level": "high",
+      "sensitivity": "personal",
+      "permissions": [],
+      "requires_confirmation": true,
+      "idempotency": "unsafe",
+      "timeout_seconds": 60
     },
     "browser.browser_open": {
       "capabilities": [

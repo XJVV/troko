@@ -36,12 +36,35 @@ Edita `.env` con:
 la verificación TLS solo se desactiva en `localhost` o loopback; los endpoints remotos
 validan el certificado TLS normalmente.
 
+## Herramientas MCP (13 herramientas)
+
+- **Bóveda y conocimiento**: `list_vault`, `read_note` (resolución directa y recursiva en `04 Estudios/`, `06 Evidence/`, `07 Reviews/`, `99 Templates/`), `search_knowledge`.
+- **Inbox**: `capture_inbox`, `create_inbox_report` (escritura de reportes en `01 Inbox/` evitando colisiones `409`).
+- **Tareas y proyectos**: `get_tasks_today`, `list_projects`, `get_project_status`.
+- **Estudio**: `start_study_session`, `save_study_record`, `confirm_study_record`, `discard_study_record`, `list_study_records`.
+
+`ObsidianClient.patch_file(...)` está implementado para actualizaciones parciales sobre encabezados/bloques/frontmatter.
+
 ## Ejecución
 
 ### Como servidor stdio (para MCP clients como Antigravity / Claude)
 
 ```bash
 python -m mcp_vitaos.server
+```
+
+Ejemplo de registro en `mcp_config.json` (Antigravity / cliente MCP):
+
+```json
+{
+  "mcpServers": {
+    "mcp-vitaos": {
+      "command": "/ruta/a/mcp-vitaos/.venv/bin/python",
+      "args": ["-m", "mcp_vitaos.server"],
+      "cwd": "/ruta/a/mcp-vitaos"
+    }
+  }
+}
 ```
 
 o con FastMCP CLI:

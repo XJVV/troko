@@ -88,3 +88,30 @@ def test_quote_vault_path_rejects_traversal_and_hidden_components(
         client._quote_vault_path("00 System/.obsidian/plugins/data.json")
     with pytest.raises(ValueError, match="hidden directories"):
         client._quote_vault_path(".mcp_staging/study_records/draft.md")
+
+
+@pytest.mark.asyncio
+async def test_patch_file_sends_headers_and_validates_inputs(
+    mock_client: tuple[ObsidianClient, respx.MockRouter],
+) -> None:
+    client, respx_mock = mock_client
+    route = respx_mock.patch("/vault/03%20Projects/Project%20-%20Demo.md").mock(
+        return_value=httpx.Response(200)
+    )
+
+    await client.patch_file(
+        "03 Projects/Project - Demo.md",
+        "- [ ] Nueva tarea",
+        operation="append",
+        target_type="heading",
+        target="Próximas acciones",
+    )
+    assert route.called
+    assert route.calls.last.request.headers["Operation"] == "append"
+    assert route.calls.last.request.headers["Target-Type"] == "heading"
+    assert route.calls.last.request.headers["Target"] == "Pr%C3%B3ximas acciones"
+
+    with pytest.raises(ValueError, match="operation"):
+        await client.patch_file("01 Inbox/a.md", "x", operation="delete")
+    with pytest.raises(ValueError, match="target_type"):
+        await client.patch_file("01 Inbox/a.md", "x", target_type="unknown")

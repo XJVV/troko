@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 import mcp_pc_control.server as server
+from mcp_pc_control.academic import AcademicOrganizer
 from mcp_pc_control.config import AppSpec, ConfigError, Settings, SystemPolicy, TargetsPolicy
 from mcp_pc_control.fileops import FileActions
 from mcp_pc_control.organize import Organizer
@@ -14,6 +15,7 @@ ALL_TOOLS = {
     "open_target",
     "media_control",
     "system_control",
+    "window_control",
     "list_dir",
     "read_text_file",
     "find_files",
@@ -25,6 +27,11 @@ ALL_TOOLS = {
     "apply_organize",
     "discard_organize",
     "undo_organize",
+    "propose_academic_migration",
+    "update_academic_migration",
+    "apply_academic_migration",
+    "discard_academic_migration",
+    "undo_academic_migration",
 }
 # These change or remove things: Troko holds them until the user confirms.
 DESTRUCTIVE_TOOLS = {
@@ -33,6 +40,8 @@ DESTRUCTIVE_TOOLS = {
     "undo_file_action",
     "apply_organize",
     "undo_organize",
+    "apply_academic_migration",
+    "undo_academic_migration",
 }
 
 
@@ -43,6 +52,7 @@ def runtime(
     rt = server.Runtime(
         policy=policy,
         organizer=Organizer(policy, tmp_path / "staging", tmp_path / "history"),
+        academic=AcademicOrganizer(policy, tmp_path / "staging", tmp_path / "history"),
         files=FileActions(policy, tmp_path / "history", tmp_path / "trash"),
         apps={"obsidian": AppSpec(command=["obsidian"])},
         targets=TargetsPolicy(),

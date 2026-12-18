@@ -302,18 +302,75 @@ class GatewayServer:
 
     # ── Client connection handler ───────────────────────────────────────
 
+    async def _dispatch_wire_message(
+        self, client: ConnectedClient, message: bytes | str
+    ) -> None:
+        if isinstance(message, bytes):
+            await self._handle_binary(client, message)
+        elif isinstance(message, str):
+            await self._handle_text(client, message)
+
     async def _handle_connection(self, conn: ServerConnection) -> None:
         client = ConnectedClient(conn=conn)
+        timeout = float(getattr(self, "_hello_timeout_seconds", 10.0))
         try:
-            async for message in conn:
-                if isinstance(message, bytes):
-                    await self._handle_binary(client, message)
-                elif isinstance(message, str):
-                    await self._handle_text(client, message)
+            ait = aiter(conn)
+            deadline = asyncio.get_running_loop().time() + timeout
+            while not client.registered:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    close_fn = getattr(conn, "close", None)
+                    if callable(close_fn):
+                        await close_fn(4401, "hello timeout")
+                    return
+                try:
+                    first_msg = await asyncio.wait_for(anext(ait), timeout=remaining)
+                except StopAsyncIteration:
+                    return
+                except TimeoutError:
+                    close_fn = getattr(conn, "close", None)
+                    if callable(close_fn):
+                        await close_fn(4401, "hello timeout")
+                    return
+                await self._dispatch_wire_message(client, first_msg)
+            async for message in ait:
+                await self._dispatch_wire_message(client, message)
         except ConnectionClosed:
             pass
         finally:
             self._clients.pop(conn, None)
+
+    def _history_snapshot_messages(self, *, limit: int = 50) -> list[dict[str, str]]:
+        history = getattr(self._agent, "history", None)
+        raw_messages = list(getattr(history, "messages", ()) or ())
+        out: list[dict[str, str]] = []
+        for msg in raw_messages[-max(1, min(limit, 200)):]:
+            role = getattr(msg, "role", "")
+            raw_text = getattr(msg, "content", None)
+            if raw_text is None:
+                raw_text = getattr(msg, "text", None)
+            text = str(raw_text or "").strip()
+            if role in {"user", "assistant"} and text:
+                out.append(
+                    {
+                        "role": role,
+                        "text": text,
+                        "model": str(getattr(msg, "provider_model", None) or ""),
+                    }
+                )
+        return out
+
+    async def _send_history_snapshot(
+        self, client: ConnectedClient, *, limit: int = 50
+    ) -> None:
+        from troko_agent.core.events import HistorySnapshotEvent
+
+        if not should_deliver_to_role(client.role, "history_snapshot"):
+            return
+        hist_evt = HistorySnapshotEvent(
+            messages=self._history_snapshot_messages(limit=limit)
+        )
+        await client.send_text(event_to_json(hist_evt))
 
     async def _send_snapshot(self, client: ConnectedClient) -> None:
         state_evt = StateChangeEvent.from_state(self._agent.state)
@@ -329,6 +386,8 @@ class GatewayServer:
             )
             if should_deliver_to_role(client.role, conf_evt.type):
                 await client.send_text(event_to_json(conf_evt))
+        if "history_sync" in getattr(client, "capabilities", ()):
+            await self._send_history_snapshot(client)
 
     async def _handle_text(self, client: ConnectedClient, raw: str) -> None:
         try:
@@ -382,8 +441,30 @@ class GatewayServer:
             )
             return
 
+        from troko_agent.gateway.protocol import GetHistoryMessage
+
+        if isinstance(msg, GetHistoryMessage):
+            await self._send_history_snapshot(client, limit=msg.limit)
+            return
+
         if isinstance(msg, UserTextMessage):
-            self._spawn_turn(self._agent.process_turn(msg.text))
+            self._spawn_turn(self._run_client_turn(client, msg.text))
+
+    async def _run_client_turn(self, client: ConnectedClient, text: str) -> None:
+        from troko_agent.core.events import ErrorEvent
+
+        try:
+            await self._agent.process_turn(text)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Error procesando turno remoto (%s)", client.role)
+            err_evt = ErrorEvent(
+                code="turn_failed",
+                message="Error procesando la solicitud en el servidor.",
+                recoverable=True,
+            )
+            if should_deliver_to_role(client.role, err_evt.type):
+                await client.send_text(event_to_json(err_evt))
+            raise exc
 
     def _spawn_turn(self, coro: Awaitable[Any]) -> None:
         async def _guarded() -> None:

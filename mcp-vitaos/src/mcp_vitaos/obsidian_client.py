@@ -122,6 +122,48 @@ class ObsidianClient:
                 vault_path=vault_path,
             ) from e
 
+    async def patch_file(
+        self,
+        vault_path: str,
+        content: str,
+        *,
+        operation: str = "replace",
+        target_type: str = "heading",
+        target: str = "",
+    ) -> None:
+        """Patch an existing note section in the vault (PATCH /vault/{path})."""
+        if operation not in ("append", "prepend", "replace"):
+            raise ValueError(f"Unsupported patch operation: {operation!r}")
+        if target_type not in ("heading", "block", "frontmatter"):
+            raise ValueError(f"Unsupported patch target_type: {target_type!r}")
+        quoted = self._quote_vault_path(vault_path)
+        encoded_target = target if target.isascii() else quote(target, safe=" ")
+        headers = {
+            "Operation": operation,
+            "Target-Type": target_type,
+            "Target": encoded_target,
+            "Content-Type": "text/markdown",
+        }
+        try:
+            response = await self._client.patch(
+                f"/vault/{quoted}",
+                content=content.encode("utf-8"),
+                headers=headers,
+            )
+            response.raise_for_status()
+        except httpx.HTTPStatusError as e:
+            raise ObsidianAPIError(
+                status_code=e.response.status_code,
+                message=e.response.text or str(e),
+                vault_path=vault_path,
+            ) from e
+        except httpx.RequestError as e:
+            raise ObsidianAPIError(
+                status_code=0,
+                message=f"Request failed: {e}",
+                vault_path=vault_path,
+            ) from e
+
     async def list_directory(self, vault_path: str = "") -> list[dict[str, Any]]:
         """List contents of a directory in the vault (GET /vault/{path}/)."""
         quoted = self._quote_vault_path(vault_path)

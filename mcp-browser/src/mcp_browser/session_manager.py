@@ -22,8 +22,17 @@ class BrowserSessionManager:
             self._playwright=await async_playwright().start()
             self._browser=await self._playwright.chromium.launch(headless=self.settings.headless)
     async def _guard_request(self, route):
-        try: await asyncio.to_thread(validate_url, route.request.url, allow_private=self.settings.allow_private_networks)
-        except Exception: await route.abort("blockedbyclient"); return
+        url = route.request.url
+        if url == "about:blank" and route.request.is_navigation_request():
+            await route.continue_()
+            return
+        try:
+            await asyncio.to_thread(
+                validate_url, url, allow_private=self.settings.allow_private_networks
+            )
+        except Exception:
+            await route.abort("blockedbyclient")
+            return
         await route.continue_()
     async def create(self) -> tuple[str, BrowserSession]:
         await self.start(); assert self._browser

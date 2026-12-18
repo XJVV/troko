@@ -26,3 +26,18 @@ class ProjectNotFound(BaseModel):
     found: Literal[False] = False
     project_name: str
     message: str
+
+
+class ProjectSummary(BaseModel):
+    name: str
+    path: str
+    kind: Literal["note", "folder"]
+    status: str = ""
+    priority: str = ""
+    life_area: str = ""
+    pending_tasks: int = 0
+
+
+class ProjectListResult(BaseModel):
+    count: int
+    projects: list[ProjectSummary]

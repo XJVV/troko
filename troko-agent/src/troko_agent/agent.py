@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import inspect
 import logging
@@ -13,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from troko_agent.core.events import (
     AgentState,
     AssistantTextEvent,
+    ErrorEvent,
     EventBus,
     TranscriptEvent,
 )
@@ -24,8 +26,13 @@ from troko_agent.core.state_machine import (
     _fold,
     classify_confirmation,
 )
-from troko_agent.llm.canonical_history import CanonicalHistory, ToolCallPart
+from troko_agent.llm.canonical_history import (
+    CanonicalHistory,
+    ToolCallPart,
+    wrap_untrusted_tool_output,
+)
 from troko_agent.llm.cascade import LLMCascade, ProviderCallError
+from troko_agent.mcp.contracts import CapabilityRegistry
 from troko_agent.mcp.registry import normalize_tool_name
 from troko_agent.persistence import SQLiteAgentStore
 from troko_agent.security.confirmation import ConfirmationEngine
@@ -47,6 +54,19 @@ _SILENCE_SENTINELS = frozenset(
     }
 )
 _CONFIRMATORY_WORDS_FOR_MODIFIER = re.compile(r"\b(si|ok|okay|vale|claro|hazlo|aplica)\b")
+_MODIFICATION_CUES = re.compile(
+    r"\b(pero|mejor|cambia|cambiar|corrige|corregir|mueve|mover|quita|quitar|"
+    r"excluye|excluir|omite|omitir|carpeta|destino|pertenece|va\s+en|no\s+va|"
+    r"en\s+vez|en\s+lugar|academ|python|programacion|cursos)\b"
+)
+_EXPLICIT_CORRECTION_AFTER_NO = re.compile(
+    r"\b(cambia|cambiar|corrige|corregir|mueve|mover|quita|quitar|excluye|excluir|"
+    r"omite|omitir|carpeta|destino|pertenece|va\s+en|no\s+va|en\s+vez|en\s+lugar)\b"
+)
+_EXCLUSION_CUES = re.compile(
+    r"\b(quita|quitar|excluye|excluir|omite|omitir|no\s+muevas|no\s+borres|"
+    r"no\s+apliques|solo\s+los\s+demas|excepto)\b"
+)
 
 
 def is_empty_or_silence_marker(text: str | None) -> bool:
@@ -97,6 +117,33 @@ def _summarize_tool_results(results: list[tuple[PendingToolCall, str]]) -> str:
             ok_messages.append(
                 f"Deshice la organización y restauré {restored} archivo{suffix}."
             )
+        elif call_name == "apply_academic_migration" and data:
+            moved = int(data.get("moved", 0))
+            uncertain = int(data.get("uncertain", 0))
+            report = data.get("report_path")
+            if uncertain:
+                msg = (
+                    f"Migración académica parcial: moví {moved} y quedaron {uncertain} "
+                    "archivo(s) en estado incierto."
+                )
+            else:
+                msg = f"Listo, migré {moved} archivo{'s' if moved != 1 else ''} a VitaOS."
+            if report:
+                msg += f" Dejé el informe en {report}."
+            ok_messages.append(msg)
+        elif call_name == "undo_academic_migration" and data:
+            restored = int(data.get("restored", 0))
+            pending = int(data.get("pending_restore", 0))
+            suffix = "s" if restored != 1 else ""
+            if data.get("partial") or pending:
+                ok_messages.append(
+                    f"Reversión académica parcial: restauré {restored} archivo{suffix}, "
+                    f"pero quedan {pending} pendiente(s) por conflicto o error."
+                )
+            else:
+                ok_messages.append(
+                    f"Deshice la migración académica y restauré {restored} archivo{suffix}."
+                )
         elif call_name == "undo_file_action" and data and data.get("restored"):
             ok_messages.append(f"Acción deshecha: restauré {data['restored']}.")
         elif call_name == "confirm_study_record" and data:
@@ -127,6 +174,9 @@ class TrokoAgent:
     )
     _QUOTA_EXHAUSTED_MESSAGE = (
         "Todos los modelos alcanzaron su límite por ahora. Inténtalo de nuevo en un momento."
+    )
+    _CONTRACT_ERROR_MESSAGE = (
+        "No pude ejecutar la herramienta por una incompatibilidad de contrato en la respuesta del modelo."
     )
     _GENERIC_ERROR_MESSAGE = "Hubo un error con el modelo. Inténtalo de nuevo."
 
@@ -223,9 +273,54 @@ class TrokoAgent:
     # ── turn & confirmation entry points ────────────────────────────────
 
     async def handle_silence_timeout(self) -> None:
-        """Silently return from LISTENING to IDLE without polluting history or TTS."""
+        """Silently return from LISTENING to AWAITING_CONFIRMATION (if pending) or IDLE."""
         if self._state_machine.state in (AgentState.LISTENING, AgentState.TRANSCRIBING):
+            pending = self._state_machine.pending
+            if pending is not None and pending.calls:
+                if self._pending_expired(pending):
+                    await self._expire_pending(pending)
+                    return
+                await self._state_machine.transition(AgentState.AWAITING_CONFIRMATION)
+                return
             await self._state_machine.transition(AgentState.IDLE)
+
+    async def _apply_confirmation_decision(
+        self,
+        pending: PendingAction,
+        decision: Literal["approve", "reject"],
+        source: Literal["voice", "gui", "hardware_button"],
+    ) -> str:
+        """Unified deterministic validation, audit, and execution/cancellation path."""
+        if self._pending_expired(pending):
+            return await self._expire_pending(pending)
+        current_digest = ConfirmationEngine.digest(
+            {"calls": [call.model_dump(mode="json") for call in pending.calls]}
+        )
+        if not pending.arguments_digest or current_digest != pending.arguments_digest:
+            self._audit_security_event(
+                "confirmation_invalidated",
+                {"action_id": pending.action_id, "reason": "arguments_changed"},
+            )
+            self._cancel_staged_operations(pending, reason="arguments_changed")
+            self._state_machine.clear_pending()
+            await self._state_machine.transition(AgentState.IDLE)
+            return "La acción pendiente cambió y la confirmación dejó de ser válida. Vuelve a solicitarla."
+
+        held = self._state_machine.pop_pending()
+        assert held is not None
+        self._audit_security_event(
+            "confirmation_approved" if decision == "approve" else "confirmation_rejected",
+            {
+                "action_id": held.action_id,
+                "source": source,
+                "calls": [{"tool": call.name, "arguments": call.args} for call in held.calls],
+            },
+        )
+        await self._state_machine.record_decision(held.action_id, decision, source)
+
+        if decision == "approve":
+            return await self._execute_confirmed_batch(held)
+        return await self._cancel_pending_batch(held)
 
     async def resolve_confirmation(
         self,
@@ -241,29 +336,22 @@ class TrokoAgent:
             return "No hay ninguna acción pendiente de confirmación."
         if self._pending_expired(pending):
             return await self._expire_pending(pending)
-        current_digest = ConfirmationEngine.digest({
-            "calls": [call.model_dump(mode="json") for call in pending.calls]
-        })
+        current_digest = ConfirmationEngine.digest(
+            {"calls": [call.model_dump(mode="json") for call in pending.calls]}
+        )
         if not pending.arguments_digest or current_digest != pending.arguments_digest:
-            self._audit_security_event("confirmation_invalidated", {"action_id": pending.action_id, "reason": "arguments_changed"})
+            self._audit_security_event(
+                "confirmation_invalidated",
+                {"action_id": pending.action_id, "reason": "arguments_changed"},
+            )
             self._cancel_staged_operations(pending, reason="arguments_changed")
             self._state_machine.clear_pending()
+            await self._state_machine.transition(AgentState.IDLE)
             return "La acción pendiente cambió y la confirmación dejó de ser válida. Vuelve a solicitarla."
         if not action_id or action_id != pending.action_id:
             return "Esa confirmación ya no está activa."
 
-        held = self._state_machine.pop_pending()
-        assert held is not None
-        self._audit_security_event(
-            "confirmation_approved" if decision == "approve" else "confirmation_rejected",
-            {"action_id": held.action_id, "source": source,
-             "calls": [{"tool": call.name, "arguments": call.args} for call in held.calls]},
-        )
-        await self._state_machine.record_decision(held.action_id, decision, source)
-
-        if decision == "approve":
-            return await self._execute_confirmed_batch(held)
-        return await self._cancel_pending_batch(held)
+        return await self._apply_confirmation_decision(pending, decision, source)
 
     async def process_turn(self, user_text: str) -> str:
         """Process one user utterance or typed line through the state machine & cascade."""
@@ -287,42 +375,211 @@ class TrokoAgent:
 
             decision = classify_confirmation(cleaned)
             if decision == ConfirmationDecision.APPROVE:
-                held = self._state_machine.pop_pending()
-                assert held is not None
-                await self._state_machine.record_decision(held.action_id, "approve", "voice")
-                return await self._execute_confirmed_batch(held)
+                return await self._apply_confirmation_decision(pending, "approve", "voice")
 
             if decision == ConfirmationDecision.REJECT:
-                held = self._state_machine.pop_pending()
-                assert held is not None
-                await self._state_machine.record_decision(held.action_id, "reject", "voice")
-                return await self._cancel_pending_batch(held)
+                folded_clean = _fold(cleaned)
+                call_names = {normalize_tool_name(c.name) for c in pending.calls}
+                is_correction = (
+                    (
+                        len(pending.calls) > 1
+                        or "move_file" in call_names
+                        or "apply_academic_migration" in call_names
+                    )
+                    and (
+                        bool(_EXPLICIT_CORRECTION_AFTER_NO.search(folded_clean))
+                        or any(self._matches_call_text(c, folded_clean) for c in pending.calls)
+                    )
+                )
+                if is_correction:
+                    handled_partial = await self._handle_pending_modification(pending, cleaned)
+                    if handled_partial is not None:
+                        return handled_partial
+                return await self._apply_confirmation_decision(pending, "reject", "voice")
 
             # UNCLEAR while AWAITING_CONFIRMATION:
             words = cleaned.split()
             if len(words) <= 3 and "?" not in cleaned:
-                # Ambiguous short noise/utterance: stay in AWAITING_CONFIRMATION without LLM.
                 prompt = "¿Confirmas o cancelas la acción pendiente?"
                 await self._bus.publish(
                     AssistantTextEvent(text=prompt, model_used="deterministic", latency_ms=0)
                 )
                 return prompt
 
-            # Substantive different utterance or conditional ("sí pero en otra carpeta"):
-            held = self._state_machine.pop_pending()
-            assert held is not None
-            await self._state_machine.record_decision(held.action_id, "reject", "voice")
-            await self._discard_held_drafts(held)
-            if _CONFIRMATORY_WORDS_FOR_MODIFIER.search(_fold(cleaned)):
-                msg = "Cancelé la acción anterior. Dime de nuevo exactamente qué quieres hacer."
-                await self._state_machine.transition(AgentState.IDLE)
-                await self._bus.publish(
-                    AssistantTextEvent(text=msg, model_used="deterministic", latency_ms=0)
-                )
-                return msg
-            # Otherwise fall through cleanly as a new unrelated user turn.
+            handled_partial = await self._handle_pending_modification(pending, cleaned)
+            if handled_partial is not None:
+                return handled_partial
 
         return await self._run_llm_turn(cleaned)
+
+    @staticmethod
+    def _matches_call_text(call: PendingToolCall, folded_text: str) -> bool:
+        tokens = set(re.findall(r"[a-z0-9]{2,}", folded_text))
+        if not tokens:
+            return False
+        arg_text = " ".join(str(v) for v in call.args.values() if isinstance(v, str))
+        folded_args = _fold(arg_text)
+        arg_tokens = set(re.findall(r"[a-z0-9]{2,}", folded_args))
+        ext_aliases = {
+            "py": ("python",),
+            "ipynb": ("python", "notebook", "jupyter"),
+            "docx": ("word", "documento"),
+            "doc": ("word", "documento"),
+            "pptx": ("powerpoint", "presentacion", "diapositiva"),
+            "ppt": ("powerpoint", "presentacion", "diapositiva"),
+            "md": ("markdown", "nota"),
+            "pdf": ("pdf", "documento"),
+        }
+        for ext, aliases in ext_aliases.items():
+            if f".{ext}" in folded_args or ext in arg_tokens:
+                arg_tokens.update(aliases)
+        return bool((tokens - {"va", "en", "no", "el", "la", "de", "para", "por", "a"}) & arg_tokens)
+
+    async def _handle_pending_modification(
+        self, pending: PendingAction, cleaned: str
+    ) -> str | None:
+        """Handle user corrections to a pending plan/batch without cancelling unaffected items."""
+        folded = _fold(cleaned)
+        call_names = {normalize_tool_name(c.name) for c in pending.calls}
+
+        # Preserve single-item trash safety guard ("sí pero en otra carpeta" -> cancel cleanly).
+        if (
+            len(pending.calls) == 1
+            and call_names == {"trash_file"}
+            and _CONFIRMATORY_WORDS_FOR_MODIFIER.search(folded)
+        ):
+            held = self._state_machine.pop_pending()
+            assert held is not None
+            self._cancel_staged_operations(held, reason="user_modified")
+            await self._state_machine.record_decision(held.action_id, "reject", "voice")
+            await self._discard_held_drafts(held)
+            msg = "Cancelé la acción anterior. Dime de nuevo exactamente qué quieres hacer."
+            await self._state_machine.transition(AgentState.IDLE)
+            await self._bus.publish(
+                AssistantTextEvent(text=msg, model_used="deterministic", latency_ms=0)
+            )
+            return msg
+
+        is_modification = bool(_MODIFICATION_CUES.search(folded))
+        if is_modification and "apply_academic_migration" in call_names:
+            # Keep staged academic migration plan alive; invalidate only the old apply confirmation.
+            held = self._state_machine.pop_pending()
+            assert held is not None
+            self._cancel_staged_operations(held, reason="plan_modified")
+            self._audit_security_event(
+                "confirmation_invalidated",
+                {"action_id": held.action_id, "reason": "academic_plan_modified"},
+            )
+            plan_ids = [
+                str(c.args.get("plan_id")) for c in held.calls if c.args.get("plan_id")
+            ]
+            ctx = (
+                f"El usuario está corrigiendo el plan de migración académica pendiente "
+                f"(plan_id={plan_ids[0] if plan_ids else ''}). Conserva intactos los demás archivos "
+                "del plan; usa update_academic_migration para actualizar únicamente los elementos "
+                "indicados (o pide aclaración concreta si falta destino) y luego llama a "
+                "apply_academic_migration para pedir nueva confirmación."
+            )
+            return await self._run_llm_turn(cleaned, extra_system_context=ctx)
+
+        if is_modification and (len(pending.calls) > 1 or "move_file" in call_names):
+            affected = [c for c in pending.calls if self._matches_call_text(c, folded)]
+            if not affected and len(pending.calls) == 1:
+                affected = list(pending.calls)
+            if not affected and len(pending.calls) > 1:
+                prompt = (
+                    "Tengo varias acciones pendientes. ¿Qué archivo o elemento concreto quieres "
+                    "cambiar o quitar sin cancelar los demás?"
+                )
+                await self._bus.publish(
+                    AssistantTextEvent(text=prompt, model_used="deterministic", latency_ms=0)
+                )
+                return prompt
+
+            affected_ids = {c.id for c in affected}
+            unaffected = [c for c in pending.calls if c.id not in affected_ids]
+            # Cancel ONLY affected staged operations; keep unaffected ones intact.
+            cancel = getattr(self._bridge, "cancel_operation", None)
+            if callable(cancel) and inspect.ismethod(cancel):
+                for call in affected:
+                    if call.operation_id:
+                        cancel(call.operation_id, reason="user_modified")
+            for call in affected:
+                if call.cancel_tool:
+                    try:
+                        await self._call_confirmed_tool(
+                            call.cancel_tool, dict(call.cancel_args), cleanup=True
+                        )
+                    except Exception:  # noqa: BLE001
+                        logger.warning("Cleanup tool %s failed during partial modify", call.cancel_tool)
+            self._audit_security_event(
+                "confirmation_partially_updated",
+                {
+                    "action_id": pending.action_id,
+                    "invalidated_calls": [c.name for c in affected],
+                    "preserved_count": len(unaffected),
+                },
+            )
+
+            # Pure exclusion ("quita X" / "no muevas X") without replacing destination.
+            if _EXCLUSION_CUES.search(folded) and not re.search(r"\b(a|en|hacia)\b", folded):
+                if not unaffected:
+                    self._state_machine.clear_pending()
+                    await self._state_machine.record_decision(pending.action_id, "reject", "voice")
+                    msg = "De acuerdo, cancelé la acción pendiente."
+                    await self._state_machine.transition(AgentState.IDLE)
+                    await self._bus.publish(
+                        AssistantTextEvent(text=msg, model_used="deterministic", latency_ms=0)
+                    )
+                    return msg
+                updated = self._state_machine.replace_pending_calls(unaffected)
+                assert updated is not None
+                reattach = getattr(self._bridge, "attach_confirmation", None)
+                if callable(reattach) and inspect.ismethod(reattach):
+                    for c in updated.calls:
+                        if c.operation_id:
+                            reattach(c.operation_id, updated.action_id)
+                targets_str = ", ".join(updated.targets[:5])
+                prompt = (
+                    f"Quité esa operación y conservé las demás ({targets_str}). "
+                    "¿Confirmas ejecutar las restantes?"
+                )
+                await self._state_machine.finalize_pending_prompt(prompt)
+                await self._bus.publish(
+                    AssistantTextEvent(text=prompt, model_used="deterministic", latency_ms=0)
+                )
+                return prompt
+
+            # Replacement/destination update: keep unaffected calls staged and re-plan affected item.
+            self._state_machine.replace_pending_calls(unaffected)
+            preserved_desc = ", ".join(
+                f"{c.name}({json.dumps(c.args, ensure_ascii=False)})" for c in unaffected
+            ) or "ninguna"
+            affected_desc = ", ".join(
+                f"{c.name}({json.dumps(c.args, ensure_ascii=False)})" for c in affected
+            )
+            ctx = (
+                f"El usuario modificó únicamente estas acciones pendientes: {affected_desc}. "
+                f"Las siguientes operaciones NO cambiaron y siguen retenidas: {preserved_desc}. "
+                "NO repitas ni canceles las operaciones conservadas; genera únicamente la "
+                "nueva llamada corregida para la operación modificada (o pide aclaración concreta)."
+            )
+            return await self._run_llm_turn(cleaned, extra_system_context=ctx)
+
+        # Unrelated utterance while pending -> cancel cleanly and run new turn.
+        held = self._state_machine.pop_pending()
+        assert held is not None
+        self._cancel_staged_operations(held, reason="user_superseded")
+        await self._state_machine.record_decision(held.action_id, "reject", "voice")
+        await self._discard_held_drafts(held)
+        if _CONFIRMATORY_WORDS_FOR_MODIFIER.search(folded):
+            msg = "Cancelé la acción anterior. Dime de nuevo exactamente qué quieres hacer."
+            await self._state_machine.transition(AgentState.IDLE)
+            await self._bus.publish(
+                AssistantTextEvent(text=msg, model_used="deterministic", latency_ms=0)
+            )
+            return msg
+        return None
 
     # ── deterministic confirmation helpers ──────────────────────────────
 
@@ -435,7 +692,39 @@ class TrokoAgent:
 
     # ── LLM multi-step turn execution ───────────────────────────────────
 
-    async def _run_llm_turn(self, user_text: str) -> str:
+    def _requires_confirmation(self, name: str, arguments: dict[str, Any]) -> bool:
+        checker = getattr(self._bridge, "requires_confirmation_for_call", None)
+        if callable(checker) and inspect.ismethod(checker):
+            return bool(checker(name, arguments))
+        return bool(self._bridge.requires_confirmation(name))
+
+    def _validate_and_normalize_args(
+        self, name: str, arguments: dict[str, Any]
+    ) -> tuple[dict[str, Any], str | None]:
+        validator = getattr(self._bridge, "validate_call_arguments", None)
+        if callable(validator) and inspect.ismethod(validator):
+            return validator(name, arguments)
+        return dict(arguments), None
+
+    def _recent_history_tool_names(self) -> set[str]:
+        names: set[str] = set()
+        for msg in self._history.windowed(self._settings.max_history_messages):
+            for tc in msg.tool_calls:
+                names.add(normalize_tool_name(tc.name))
+        return names
+
+    def _maybe_wrap_untrusted(self, tool_name: str, result: str) -> str:
+        server_for = getattr(self._bridge, "server_for", None)
+        server = server_for(tool_name) if callable(server_for) else ""
+        data = _extract_json_dict(result)
+        is_untrusted = server == "browser" or (data is not None and data.get("untrusted_content") is True)
+        if is_untrusted and not result.startswith("[ERROR]"):
+            return wrap_untrusted_tool_output(tool_name, server or "external", result)
+        return result
+
+    async def _run_llm_turn(
+        self, user_text: str, *, extra_system_context: str | None = None
+    ) -> str:
         t_turn = self._clock()
         await self._state_machine.transition(AgentState.THINKING)
         self._history.add_user(user_text)
@@ -448,7 +737,15 @@ class TrokoAgent:
         )
         selected_tool_names: set[str] = set()
         if registry_routing:
-            selected_tool_names.update(s.exposed_name for s in self._bridge.search_tools(user_text, limit=6))
+            selected_tool_names.update(
+                s.exposed_name for s in self._bridge.search_tools(user_text, limit=8)
+            )
+            selected_tool_names.update(
+                name
+                for name in self._recent_history_tool_names()
+                if name in self._bridge.specs
+            )
+            selected_tool_names = self._expand_followup_tools(selected_tool_names)
         else:
             tools_arg = self._tools_argument()
         max_iters = max(1, self._settings.max_tool_iterations)
@@ -456,26 +753,100 @@ class TrokoAgent:
         staged_study_paths: list[str] = []
         handled_plans: set[str] = set()
         handled_study_paths: set[str] = set()
+        contract_retries = 0
+        max_contract_retries = 2
+        turn_extra_context = extra_system_context
 
         try:
             for _ in range(max_iters):
+                exposed_names: frozenset[str] | None = None
                 if registry_routing:
                     tools_arg = self._bridge.tool_view(selected_tool_names, include_discovery=True)
+                    exposed_names = getattr(
+                        tools_arg, "exposed_names", frozenset(selected_tool_names) | {"discover_tools"}
+                    )
                 await self._state_machine.transition(AgentState.THINKING)
-                reply = await self._cascade.generate(
-                    self._history, tools=tools_arg, allow_tools=True
-                )
+                try:
+                    generate_kwargs: dict[str, Any] = {"tools": tools_arg, "allow_tools": True}
+                    if turn_extra_context:
+                        generate_kwargs["extra_system_context"] = turn_extra_context
+                    reply = await self._cascade.generate(self._history, **generate_kwargs)
+                except ProviderCallError as exc:
+                    if exc.is_contract_error and contract_retries < max_contract_retries:
+                        contract_retries += 1
+                        self._audit_security_event(
+                            "tool_contract_error",
+                            {
+                                "status_code": exc.status_code,
+                                "missing_tool": exc.missing_tool,
+                                "error": exc.message[:300],
+                                "retry": contract_retries,
+                            },
+                        )
+                        exposed_list = ", ".join(sorted(exposed_names)) if exposed_names else "las expuestas"
+                        turn_extra_context = (
+                            (extra_system_context + "\n\n" if extra_system_context else "")
+                            + f"Error de contrato anterior: {exc.message}. "
+                            f"SOLO puedes invocar herramientas presentes en este listado: [{exposed_list}]. "
+                            "Si necesitas otra capacidad, llama primero a discover_tools(query=...)."
+                        )
+                        continue
+                    raise
 
                 if reply.tool_calls:
                     await self._state_machine.transition(AgentState.EXECUTING_TOOLS)
                     normalized_calls, any_renamed = self._normalize_tool_calls(reply.tool_calls)
+                    validated_calls: list[ToolCallPart] = []
+                    call_errors: dict[int, str] = {}
+                    for idx, tc in enumerate(normalized_calls):
+                        if tc.name == "discover_tools":
+                            validated_calls.append(tc)
+                            continue
+                        if exposed_names is not None and tc.name not in exposed_names:
+                            contract_retries += 1
+                            self._audit_security_event(
+                                "tool_contract_violation",
+                                {
+                                    "tool": tc.name,
+                                    "reason": "tool_not_in_request_tools",
+                                    "exposed_tools": sorted(exposed_names),
+                                },
+                            )
+                            call_errors[idx] = (
+                                f"[ERROR] La herramienta '{tc.name}' no estaba expuesta en esta solicitud. "
+                                f"Disponibles: {', '.join(sorted(exposed_names))}. "
+                                "Usa discover_tools(query=...) si necesitas otra."
+                            )
+                            validated_calls.append(tc)
+                            continue
+                        norm_args, arg_err = self._validate_and_normalize_args(tc.name, tc.arguments)
+                        if arg_err is not None:
+                            contract_retries += 1
+                            self._audit_security_event(
+                                "tool_contract_violation",
+                                {"tool": tc.name, "reason": "invalid_arguments", "error": arg_err},
+                            )
+                            call_errors[idx] = f"[ERROR] {arg_err}"
+                            validated_calls.append(tc)
+                            continue
+                        if norm_args != tc.arguments:
+                            any_renamed = True
+                            validated_calls.append(tc.model_copy(update={"arguments": norm_args}))
+                        else:
+                            validated_calls.append(tc)
+
                     self._history.add_assistant_tool_calls(
-                        normalized_calls,
+                        validated_calls,
                         text=reply.text,
                         provider_model=reply.source,
                         google_raw_content=None if any_renamed else reply.raw_content,
                     )
-                    for tc in normalized_calls:
+                    for idx, tc in enumerate(validated_calls):
+                        if idx in call_errors:
+                            self._history.add_tool_result(
+                                tc.id, tc.name, call_errors[idx], is_error=True
+                            )
+                            continue
                         if tc.name == "apply_organize" and tc.arguments.get("plan_id"):
                             handled_plans.add(str(tc.arguments["plan_id"]))
                         elif tc.name == "discard_organize" and tc.arguments.get("plan_id"):
@@ -490,9 +861,24 @@ class TrokoAgent:
                             found = self._bridge.search_tools(q, limit=6)
                             added = [s for s in found if s.exposed_name not in selected_tool_names]
                             selected_tool_names.update(s.exposed_name for s in added)
-                            tool_result = json.dumps({"query": q, "tools": [{"name": s.exposed_name, "server": s.server_name, "description": s.description[:240]} for s in found], "new_tools_enabled": [s.exposed_name for s in added]}, ensure_ascii=False)
+                            selected_tool_names = self._expand_followup_tools(selected_tool_names)
+                            tool_result = json.dumps(
+                                {
+                                    "query": q,
+                                    "tools": [
+                                        {
+                                            "name": s.exposed_name,
+                                            "server": s.server_name,
+                                            "description": s.description[:240],
+                                        }
+                                        for s in found
+                                    ],
+                                    "new_tools_enabled": [s.exposed_name for s in added],
+                                },
+                                ensure_ascii=False,
+                            )
                             is_err = not bool(found)
-                        elif self._bridge.requires_confirmation(tc.name):
+                        elif self._requires_confirmation(tc.name, tc.arguments):
                             held = self._hold_call(tc.id, tc.name, tc.arguments)
                             if held:
                                 tool_result = self._confirmation_notice(tc.name, tc.arguments)
@@ -502,15 +888,20 @@ class TrokoAgent:
                                 is_err = True
                         else:
                             raw = await self._bridge.call_tool(tc.name, tc.arguments)
-                            tool_result = self._clip_tool_result(raw)
-                            is_err = tool_result.startswith("[ERROR]")
+                            clipped = self._clip_tool_result(raw)
+                            tool_result = self._maybe_wrap_untrusted(tc.name, clipped)
+                            is_err = clipped.startswith("[ERROR]")
                             self._track_two_step_drafts(
-                                tc.name, tool_result, staged_plans, staged_study_paths
+                                tc.name, clipped, staged_plans, staged_study_paths
                             )
 
                         self._history.add_tool_result(
                             tc.id, tc.name, tool_result, is_error=is_err
                         )
+                    if contract_retries > max_contract_retries:
+                        self._history.add_assistant_text(self._CONTRACT_ERROR_MESSAGE)
+                        await self._state_machine.transition(AgentState.IDLE)
+                        return self._CONTRACT_ERROR_MESSAGE
                     continue
 
                 # Auto-stage any unconfirmed organize plan or study record draft so the
@@ -557,20 +948,45 @@ class TrokoAgent:
             self._history.add_assistant_text("Se alcanzó el límite de llamadas a herramientas.")
             await self._state_machine.transition(AgentState.IDLE)
             return "Se alcanzó el límite de llamadas a herramientas."
+        except asyncio.CancelledError:
+            self._history.rollback_failed_turn()
+            await self._state_machine.transition(AgentState.IDLE)
+            raise
         except ProviderCallError as exc:
             self._history.rollback_failed_turn()
             await self._state_machine.transition(AgentState.ERROR, detail=str(exc))
             logger.error("Turno fallido (%s): %s", exc.status_code, exc.message)
+            if exc.is_contract_error:
+                msg = self._CONTRACT_ERROR_MESSAGE
+                code = "tool_contract_error"
+            elif exc.status_code == 429:
+                msg = self._QUOTA_EXHAUSTED_MESSAGE
+                code = "quota_exhausted"
+            else:
+                msg = self._UNAVAILABLE_MESSAGE
+                code = "provider_unavailable"
+            await self._bus.publish(ErrorEvent(code=code, message=msg, recoverable=True))
             await self._state_machine.transition(AgentState.IDLE)
-            if exc.status_code == 429:
-                return self._QUOTA_EXHAUSTED_MESSAGE
-            return self._UNAVAILABLE_MESSAGE
+            return msg
         except Exception as exc:  # noqa: BLE001
             self._history.rollback_failed_turn()
             await self._state_machine.transition(AgentState.ERROR, detail=str(exc))
             logger.exception("Error inesperado en el turno")
+            await self._bus.publish(
+                ErrorEvent(
+                    code="unexpected_turn_error",
+                    message=self._GENERIC_ERROR_MESSAGE,
+                    recoverable=True,
+                )
+            )
             await self._state_machine.transition(AgentState.IDLE)
             return self._GENERIC_ERROR_MESSAGE
+
+    def _expand_followup_tools(self, selected: set[str]) -> set[str]:
+        capabilities = getattr(self._bridge, "capabilities", None)
+        if isinstance(capabilities, CapabilityRegistry):
+            return capabilities.expand_followups(selected)
+        return selected
 
     def _tools_argument(self) -> Any:
         # Prefer ToolRegistry when it has specs (supports compact OpenAI schemas),
@@ -632,6 +1048,9 @@ class TrokoAgent:
         if name == "apply_organize" and args.get("plan_id"):
             cancel_tool = "discard_organize"
             cancel_args = {"plan_id": args["plan_id"]}
+        elif name == "apply_academic_migration" and args.get("plan_id"):
+            cancel_tool = "discard_academic_migration"
+            cancel_args = {"plan_id": args["plan_id"]}
         elif name == "confirm_study_record" and args.get("staging_path"):
             cancel_tool = "discard_study_record"
             cancel_args = {"staging_path": args["staging_path"]}
@@ -661,7 +1080,9 @@ class TrokoAgent:
             cancel_args=cancel_args,
         )
         risk: Literal["low", "medium", "high"] = (
-            "high" if name in ("trash_file", "apply_organize") else "medium"
+            "high"
+            if name in ("trash_file", "apply_organize", "apply_academic_migration", "undo_academic_migration")
+            else "medium"
         )
         pending = self._state_machine.add_pending_call(pending_call, risk_level=risk)
         was_added = any(existing.id == call_id for existing in pending.calls)

@@ -123,6 +123,42 @@
       ]
     },
     {
+      "id": "allow-vitaos-list_projects",
+      "server": "vitaos",
+      "tool": "list_projects",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "read"
+      ]
+    },
+    {
+      "id": "allow-vitaos-list_study_records",
+      "server": "vitaos",
+      "tool": "list_study_records",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "read"
+      ]
+    },
+    {
+      "id": "allow-vitaos-create_inbox_report",
+      "server": "vitaos",
+      "tool": "create_inbox_report",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "write"
+      ]
+    },
+    {
       "id": "allow-pc-open_target",
       "server": "pc",
       "tool": "open_target",
@@ -282,6 +318,78 @@
       "id": "allow-pc-undo_organize",
       "server": "pc",
       "tool": "undo_organize",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "write"
+      ]
+    },
+    {
+      "id": "allow-pc-window_control",
+      "server": "pc",
+      "tool": "window_control",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "execute"
+      ]
+    },
+    {
+      "id": "allow-pc-propose_academic_migration",
+      "server": "pc",
+      "tool": "propose_academic_migration",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "write"
+      ]
+    },
+    {
+      "id": "allow-pc-update_academic_migration",
+      "server": "pc",
+      "tool": "update_academic_migration",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "write"
+      ]
+    },
+    {
+      "id": "allow-pc-apply_academic_migration",
+      "server": "pc",
+      "tool": "apply_academic_migration",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "write"
+      ]
+    },
+    {
+      "id": "allow-pc-discard_academic_migration",
+      "server": "pc",
+      "tool": "discard_academic_migration",
+      "allow": true,
+      "permissions": [],
+      "max_risk": "high",
+      "max_sensitivity": "personal",
+      "operation_types": [
+        "delete"
+      ]
+    },
+    {
+      "id": "allow-pc-undo_academic_migration",
+      "server": "pc",
+      "tool": "undo_academic_migration",
       "allow": true,
       "permissions": [],
       "max_risk": "high",

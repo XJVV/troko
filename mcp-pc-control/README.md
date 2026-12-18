@@ -14,13 +14,19 @@ your PC, inside a permission policy you control in `pc-control.json`.
 | `read_text_file(path, max_chars, offset)` | Reads an allowed text/Markdown/source file with bounded output. | 0 |
 | `create_directory(path)` | Creates a directory and missing parent directories inside `write_roots`; repeated calls are safe. | 1 |
 | `find_files(query, root)` | Finds files/folders by name (accent-insensitive, all words must match). | 0 |
+| `window_control(action, target?, confirmed?)` | `list_windows`, `focus_window`, `minimize_window`, `maximize_window`, `close_window` (`wmctrl`/`xdotool`/`hyprctl`/`swaymsg`). `close_window` requires confirmation. | 1 (**2** close) |
 | `propose_organize(path, by)` | Builds a plan to sort a folder by `category` or `date`. **Moves nothing.** | 1 |
-| `move_file(src, dst)` | Moves/renames a file or folder. A `dst` ending in `/` is a folder (created if missing). Never overwrites. | **2** |
+| `move_file(src, dst)` | Moves/renames a file or folder. Canonical `src`/`dst` contract with explicit adapter for `source`/`destination` and `source_path`/`destination_path`. Never overwrites. | **2** |
 | `trash_file(path)` | Sends to the XDG trash (the one your file manager shows). Never deletes permanently. | **2** |
 | `undo_file_action(id?)` | Undoes the last `move_file` / `trash_file`. | **2** |
 | `apply_organize(plan_id)` | Executes an organize plan. | **2** |
 | `undo_organize(plan_id?)` | Puts an applied plan's files back. | **2** |
 | `discard_organize(plan_id)` | Drops a plan. | 1 |
+| `propose_academic_migration(sources?, vitaos_path?, recursive?, cursor?)` | Inventories academic files (`.pdf`, `.docx`, `.pptx`, `.md`, `.py`, etc.), discovers VitaOS categories, detects SHA-256 duplicates/conflicts and ambiguous Python files without blind defaults; flags incomplete inventories explicitly at `MAX_SCAN_FILES = 2000` and supports cursor pagination. | 1 |
+| `update_academic_migration(plan_id, updates)` | Partially updates specific destinations or excludes files in a staged academic migration plan while keeping unaffected items intact. | 1 |
+| `apply_academic_migration(plan_id)` | Executes approved moves with per-step durable state persistence, crash reconciliation/resume without duplicates, SHA-256 verification, `[INCIERTO]` tracking, and a verified quantitative Markdown report into `01 Inbox/`. | **2** |
+| `discard_academic_migration(plan_id)` | Discards a staged academic migration plan. | 1 |
+| `undo_academic_migration(plan_id?)` | Restores files moved by an applied or interrupted academic migration plan without overwriting existing files; preserves `undone_at = null` on partial/conflicted restorations so retries remain idempotent. | **2** |
 
 **Level 2** tools carry MCP's `destructiveHint`. Troko (`troko-agent`) holds those calls until
 you answer "sí", and runs them with exactly the arguments that were held; the model cannot skip
@@ -70,9 +76,7 @@ If the file does not exist the server starts in a **safe default**: browse-only,
 moved, trashed, organized or launched. An invalid file stops the server with a message saying
 what to fix. Files from the first cut (without `write_roots`, `targets` or `system`) still load.
 
-State lives next to the project: pending organize plans in `.pc_staging/` (24 h), undo history in
-`.pc_history/` (organize plans, and `files/` for moves and trashing). The trash is the standard
-`$XDG_DATA_HOME/Trash` (`~/.local/share/Trash`).
+State lives next to the project: pending organize plans in `.pc_staging/` (24 h), academic migration plans in `.pc_staging/academic/` (24 h), and undo history in `.pc_history/` (`files/`, `academic/`, and organize plans). The trash is the standard `$XDG_DATA_HOME/Trash` (`~/.local/share/Trash`). Optional text extraction for `.pdf` uses `pdftotext` (`poppler-utils`); `window_control` uses `wmctrl`, `xdotool`, `hyprctl`, or `swaymsg`.
 
 ## System tools it uses
 

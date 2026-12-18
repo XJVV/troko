@@ -95,20 +95,50 @@ async def _resolve_note_path(raw_path: str, client: ObsidianClient) -> str | Non
     with_md = target_stem if target_stem.endswith(".md") else f"{target_stem}.md"
 
     candidates: list[str] = []
-    for folder in ("", "00 System", "01 Inbox", "02 Direction", "03 Projects", "05 References"):
+    primary_roots = (
+        "",
+        "00 System",
+        "01 Inbox",
+        "02 Direction",
+        "03 Projects",
+        "05 References",
+    )
+    extended_roots = (
+        "04 Estudios",
+        "06 Evidence",
+        "07 Reviews",
+        "99 Templates",
+    )
+
+    async def _scan_folder(folder: str, depth_left: int) -> None:
         try:
             items = await client.list_directory(folder)
         except ObsidianAPIError:
-            continue
+            return
+        subfolders: list[str] = []
         for item in items:
-            if item.get("type") == "folder":
-                continue
             name = str(item.get("name", "")).strip("/")
-            if not name or name.startswith("."):
+            if not name or name.startswith(".") or name in _SKIP_PREFIXES:
                 continue
             rel = f"{folder}/{name}" if folder else name
+            if item.get("type") == "folder":
+                if folder and depth_left > 1:
+                    subfolders.append(rel)
+                continue
             if rel.casefold() == target_cf or name.casefold() in (target_stem, with_md):
                 candidates.append(rel)
+        for sub in subfolders:
+            await _scan_folder(sub, depth_left - 1)
+
+    for root_folder in primary_roots:
+        await _scan_folder(root_folder, 1)
+
+    if not candidates:
+        for root_folder in primary_roots:
+            if root_folder:
+                await _scan_folder(root_folder, 3)
+        for root_folder in extended_roots:
+            await _scan_folder(root_folder, 4)
 
     deduped = list(dict.fromkeys(candidates))
     if len(deduped) == 1:

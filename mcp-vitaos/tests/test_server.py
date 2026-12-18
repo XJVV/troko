@@ -32,6 +32,9 @@ async def test_mcp_server_tools_registered() -> None:
         "save_study_record",
         "confirm_study_record",
         "discard_study_record",
+        "list_projects",
+        "list_study_records",
+        "create_inbox_report",
     ]
     for expected in expected_tools:
         assert expected in tool_names

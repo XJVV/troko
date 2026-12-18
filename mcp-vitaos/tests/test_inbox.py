@@ -6,9 +6,9 @@ import pytest
 import respx
 
 from mcp_vitaos.models.common import ObsidianAPIError
-from mcp_vitaos.models.inbox import InboxCaptureInput
+from mcp_vitaos.models.inbox import InboxCaptureInput, InboxReportInput
 from mcp_vitaos.obsidian_client import ObsidianClient
-from mcp_vitaos.tools.inbox import capture_inbox
+from mcp_vitaos.tools.inbox import capture_inbox, create_inbox_report
 
 
 @pytest.mark.asyncio
@@ -87,3 +87,24 @@ async def test_capture_inbox_propagates_409_already_exists(
 
     assert exc_info.value.status_code == 409
     assert "File already exists" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_create_inbox_report_avoids_409_collision(
+    mock_client: tuple[ObsidianClient, respx.MockRouter],
+) -> None:
+    client, respx_mock = mock_client
+    today = date.today().isoformat()
+    first = quote("01 Inbox/Inbox - Reporte Mensual.md", safe="/")
+    second = quote(f"01 Inbox/Inbox - Reporte Mensual {today}.md", safe="/")
+
+    respx_mock.put(f"/vault/{first}").mock(return_value=httpx.Response(409, text="Exists"))
+    second_route = respx_mock.put(f"/vault/{second}").mock(return_value=httpx.Response(204))
+
+    res = await create_inbox_report(
+        InboxReportInput(title="Reporte Mensual", content="## Resumen\nTodo OK."),
+        client,
+    )
+    assert res.status == "created"
+    assert res.path == f"01 Inbox/Inbox - Reporte Mensual {today}.md"
+    assert second_route.called

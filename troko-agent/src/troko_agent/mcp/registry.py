@@ -20,7 +20,22 @@ from pydantic import BaseModel, Field
 from dotenv import dotenv_values
 
 from troko_agent.core.events import EventBus, ToolEvent
-from troko_agent.security import AuditEngine, ConfirmationEngine, PolicyDocument, PolicyEngine, SecurityConfig, ToolSecurityMetadata, redact_arguments, redact_text
+from troko_agent.mcp.contracts import (
+    CapabilityRegistry,
+    requires_confirmation_for_call as contract_requires_confirmation,
+    validate_and_normalize_arguments,
+)
+from troko_agent.security import (
+    AuditEngine,
+    ConfirmationEngine,
+    ConfirmationError,
+    PolicyDocument,
+    PolicyEngine,
+    SecurityConfig,
+    ToolSecurityMetadata,
+    redact_arguments,
+    redact_text,
+)
 from troko_agent.operations import OperationState, SQLiteOperationJournal
 
 if TYPE_CHECKING:
@@ -37,27 +52,7 @@ _JSON_TO_GEMINI: dict[str, str] = {
     "object": "OBJECT",
 }
 
-_COMPACT_DESC_MAX_CHARS = 120
-
-_SEARCH_SYNONYMS: dict[str, set[str]] = {
-    "guardar": {"save", "store", "write"},
-    "guarda": {"save", "store", "write"},
-    "registro": {"record", "log", "entry"},
-    "registros": {"records", "logs", "entries"},
-    "estudio": {"study"},
-    "estudiar": {"study"},
-    "sesion": {"session"},
-    "sesiones": {"sessions"},
-    "confirmar": {"confirm", "approve"},
-    "descartar": {"discard", "delete"},
-    "buscar": {"search", "find"},
-    "nota": {"note"},
-    "notas": {"notes"},
-    "tarea": {"task"},
-    "tareas": {"tasks"},
-    "proyecto": {"project"},
-    "proyectos": {"projects"},
-}
+_COMPACT_DESC_MAX_CHARS = 68
 
 
 @dataclass
@@ -170,8 +165,15 @@ class ToolRegistry:
         self._policy = PolicyEngine(PolicyDocument.load(config_base / "policies.json"))
         self._operation_journal = SQLiteOperationJournal(settings.agent_db_path)
         self._audit = AuditEngine(settings.agent_db_path)
+        self._confirmation_engine = ConfirmationEngine(ttl_seconds=300.0)
+        self._operation_grants: dict[str, str] = {}
+        self._capabilities = CapabilityRegistry(self)
         env_file = configured_base / ".env"
         self._dotenv_values = dotenv_values(env_file) if env_file.is_file() else {}
+
+    @property
+    def capabilities(self) -> CapabilityRegistry:
+        return self._capabilities
 
     @property
     def specs(self) -> dict[str, ToolSpec]:
@@ -202,31 +204,64 @@ class ToolRegistry:
         )
         return decision.allowed
 
+    def validate_call_arguments(self, name: str, arguments: Any) -> tuple[dict[str, Any], str | None]:
+        """Validate and normalize arguments against the centralized ToolSpec contract."""
+        normalized_name = normalize_tool_name(name)
+        spec = self._specs.get(normalized_name)
+        if spec is None:
+            return (dict(arguments) if isinstance(arguments, dict) else {}), (
+                f"Herramienta desconocida: {normalized_name}."
+            )
+        return validate_and_normalize_arguments(spec, arguments)
+
+    def requires_confirmation_for_call(self, name: str, arguments: dict[str, Any]) -> bool:
+        """True if tool metadata or specific action arguments (e.g. close_window) require approval."""
+        normalized_name = normalize_tool_name(name)
+        spec = self._specs.get(normalized_name)
+        if spec is None:
+            return normalized_name in self._confirm
+        return contract_requires_confirmation(spec, arguments)
+
     def stage_operation(self, name: str, arguments: dict[str, Any]) -> str | None:
         """Persist a high-risk operation before asking the user to approve it."""
         normalized = normalize_tool_name(name)
         route = self._routes.get(normalized)
         spec = self._specs.get(normalized)
-        if route is None or spec is None or not spec.requires_confirmation or not self.is_authorized(normalized):
+        if route is None or spec is None or not self.is_authorized(normalized):
+            return None
+        normalized_args, err = validate_and_normalize_arguments(spec, arguments)
+        if err is not None or not contract_requires_confirmation(spec, normalized_args):
+            if err is not None:
+                self.audit_event(
+                    "operation_invalid_arguments",
+                    details={"tool": normalized, "error": err, "arguments": arguments},
+                )
             return None
         server_name, _ = route
-        safe_arguments = redact_arguments(arguments, spec.security.sensitivity)
+        safe_arguments = redact_arguments(normalized_args, spec.security.sensitivity)
         operation = self._operation_journal.create(
             server=server_name,
             tool=spec.original_name,
-            arguments=arguments,
+            arguments=normalized_args,
             stored_arguments=safe_arguments,
         )
         self._operation_journal.transition(operation.operation_id, OperationState.AUTHORIZED)
         self._operation_journal.transition(operation.operation_id, OperationState.PENDING_CONFIRMATION)
-        self._audit.record("confirmation_staged", operation_id=operation.operation_id,
-                           details={"server": server_name, "tool": spec.original_name, "arguments": safe_arguments})
+        grant = self._confirmation_engine.issue(operation.operation_id, normalized_args)
+        self._operation_grants[operation.operation_id] = grant.confirmation_id
+        self._audit.record(
+            "confirmation_staged",
+            operation_id=operation.operation_id,
+            details={"server": server_name, "tool": spec.original_name, "arguments": safe_arguments},
+        )
         return operation.operation_id
 
     def attach_confirmation(self, operation_id: str, confirmation_id: str) -> None:
         self._operation_journal.set_confirmation_id(operation_id, confirmation_id)
 
     def cancel_operation(self, operation_id: str, *, reason: str = "cancelled") -> bool:
+        self._operation_grants.pop(operation_id, None)
+        self._confirmation_engine.invalidate_operation(operation_id)
         try:
             operation = self._operation_journal.get(operation_id)
             if operation.state != OperationState.PENDING_CONFIRMATION:
@@ -239,37 +274,8 @@ class ToolRegistry:
             return False
 
     def search_tools(self, query: str, *, limit: int = 6) -> list[ToolSpec]:
-        """Find authorized tools using lexical matching and Spanish-English synonyms."""
-        if limit <= 0 or not self._specs:
-            return []
-        stop = {
-            "a", "al", "algo", "con", "de", "del", "el", "en",
-            "la", "las", "lo", "los", "mi", "mis", "para", "por",
-            "que", "quiero", "un", "una", "uno", "y",
-            "the", "to", "and", "for", "with", "please",
-        }
-        terms = self._search_tokens(query) - stop
-        if not terms:
-            return []
-        expanded_terms = set(terms)
-        for term in terms:
-            expanded_terms.update(_SEARCH_SYNONYMS.get(term, set()))
-        ranked: list[tuple[int, int, ToolSpec]] = []
-        for pos, spec in enumerate(self._specs.values()):
-            if not self.is_authorized(spec.exposed_name):
-                continue
-            name_tokens = self._search_tokens(spec.exposed_name)
-            server_tokens = self._search_tokens(spec.server_name)
-            description_tokens = self._search_tokens(spec.description)
-            score = (
-                5 * len(expanded_terms & name_tokens)
-                + 2 * len(expanded_terms & server_tokens)
-                + len(expanded_terms & description_tokens)
-            )
-            if score:
-                ranked.append((score, -pos, spec))
-        ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        return [item[2] for item in ranked[:limit]]
+        """Find authorized tools using Spanish-English capability matching."""
+        return self._capabilities.search(query, limit=limit)
 
     def tool_view(self, names: set[str] | list[str] | tuple[str, ...], *, include_discovery: bool = True) -> "ToolRegistryView":
         allowed = {normalize_tool_name(name) for name in names}
@@ -281,6 +287,8 @@ class ToolRegistry:
 
     async def connect(self) -> list[types.Tool]:
         """Load and validate static catalog specs without starting MCP servers."""
+        self._operation_grants.clear()
+        self._confirmation_engine = ConfirmationEngine(ttl_seconds=300.0)
         recovered = self._operation_journal.recover_after_restart()
         for operation in recovered:
             self._audit.record("operation_recovered", operation_id=operation.operation_id,
@@ -751,10 +759,6 @@ class ToolRegistry:
         }
         if not compact and node.get("description"):
             out["description"] = node["description"]
-        elif compact and node.get("description"):
-            short = _compact_description(str(node["description"]), max_chars=70)
-            if short:
-                out["description"] = short
         if node.get("enum"):
             out["enum"] = list(node["enum"])
         if json_type == "array":
@@ -889,51 +893,129 @@ class ToolRegistry:
         if route is None or spec is None:
             return ToolExecutionResult(tool=normalized_name, server="", output="[ERROR] La ruta de la herramienta no tiene metadata de seguridad.", is_error=True)
         server_name, _ = route
-        if spec.requires_confirmation and not confirmed:
-            self.audit_event("confirmation_required", details={"tool": normalized_name, "arguments": arguments})
+        normalized_args, contract_err = validate_and_normalize_arguments(spec, arguments)
+        if contract_err is not None:
+            if operation_id:
+                self.cancel_operation(operation_id, reason="invalid_arguments")
+            self.audit_event(
+                "operation_invalid_arguments",
+                details={"tool": normalized_name, "error": contract_err, "arguments": arguments},
+            )
+            message = f"[ERROR] {contract_err}"
+            await self._bus.publish(
+                ToolEvent(tool=normalized_name, server=server_name, status="error", summary=message)
+            )
+            return ToolExecutionResult(
+                tool=normalized_name, server=server_name, output=message, is_error=True
+            )
+
+        needs_confirm = contract_requires_confirmation(spec, normalized_args)
+        if needs_confirm and not confirmed:
+            self.audit_event(
+                "confirmation_required",
+                details={"tool": normalized_name, "arguments": normalized_args},
+            )
             message = "[ERROR] Esta operación requiere confirmación explícita del usuario."
-            await self._bus.publish(ToolEvent(tool=normalized_name, server=server_name, status="error", summary=message))
-            return ToolExecutionResult(tool=normalized_name, server=server_name, output=message, is_error=True)
-        if spec.requires_confirmation and confirmed and not operation_id and not (cleanup and spec.security.cleanup_only):
+            await self._bus.publish(
+                ToolEvent(tool=normalized_name, server=server_name, status="error", summary=message)
+            )
+            return ToolExecutionResult(
+                tool=normalized_name, server=server_name, output=message, is_error=True
+            )
+        if needs_confirm and confirmed and not operation_id and not (cleanup and spec.security.cleanup_only):
             message = "[ERROR] La confirmación no está vinculada a una operación pendiente."
-            return ToolExecutionResult(tool=normalized_name, server=server_name, output=message, is_error=True)
+            return ToolExecutionResult(
+                tool=normalized_name, server=server_name, output=message, is_error=True
+            )
         if cleanup and not spec.security.cleanup_only:
             message = "[ERROR] Esta herramienta no está autorizada como limpieza de una operación pendiente."
-            return ToolExecutionResult(tool=normalized_name, server=server_name, output=message, is_error=True)
-        decision = self._policy.authorize(server_name, spec.original_name, spec.security,
-                                          granted_permissions=self._security_config.granted_permissions)
+            return ToolExecutionResult(
+                tool=normalized_name, server=server_name, output=message, is_error=True
+            )
+        decision = self._policy.authorize(
+            server_name,
+            spec.original_name,
+            spec.security,
+            granted_permissions=self._security_config.granted_permissions,
+        )
         if not decision.allowed:
             if operation_id:
-                try: self._operation_journal.transition(operation_id, OperationState.FAILED, error=decision.reason)
-                except Exception: pass
+                try:
+                    self._operation_journal.transition(
+                        operation_id, OperationState.FAILED, error=decision.reason
+                    )
+                except Exception:
+                    pass
+                self._operation_grants.pop(operation_id, None)
+                self._confirmation_engine.invalidate_operation(operation_id)
             message = f"[ERROR] Operación denegada por política local: {decision.reason}."
-            self._audit.record("operation_denied", operation_id=operation_id,
-                               details={"server": server_name, "tool": spec.original_name, "reason": decision.reason, "policy": decision.matched_policy})
-            await self._bus.publish(ToolEvent(tool=normalized_name, server=server_name, status="error", summary=message))
-            return ToolExecutionResult(tool=normalized_name, server=server_name, output=message, is_error=True)
+            self._audit.record(
+                "operation_denied",
+                operation_id=operation_id,
+                details={
+                    "server": server_name,
+                    "tool": spec.original_name,
+                    "reason": decision.reason,
+                    "policy": decision.matched_policy,
+                },
+            )
+            await self._bus.publish(
+                ToolEvent(tool=normalized_name, server=server_name, status="error", summary=message)
+            )
+            return ToolExecutionResult(
+                tool=normalized_name, server=server_name, output=message, is_error=True
+            )
 
-        safe_arguments = redact_arguments(arguments, spec.security.sensitivity)
+        safe_arguments = redact_arguments(normalized_args, spec.security.sensitivity)
         if operation_id:
             operation = self._operation_journal.get(operation_id)
-            if (operation.server != server_name or operation.tool != spec.original_name
-                    or operation.arguments_hash != ConfirmationEngine.digest(arguments)
-                    or operation.state != OperationState.PENDING_CONFIRMATION
-                    or not confirmation_id or operation.confirmation_id != confirmation_id):
+            if (
+                operation.server != server_name
+                or operation.tool != spec.original_name
+                or operation.arguments_hash != ConfirmationEngine.digest(normalized_args)
+                or operation.state != OperationState.PENDING_CONFIRMATION
+                or not confirmation_id
+                or operation.confirmation_id != confirmation_id
+            ):
                 message = "[ERROR] La confirmación no coincide con la operación pendiente."
                 self.cancel_operation(operation_id, reason="confirmation_mismatch")
-                return ToolExecutionResult(tool=normalized_name, server=server_name, output=message, is_error=True)
+                return ToolExecutionResult(
+                    tool=normalized_name, server=server_name, output=message, is_error=True
+                )
+            grant_id = self._operation_grants.pop(operation_id, None)
+            if grant_id is not None:
+                try:
+                    self._confirmation_engine.consume(grant_id, operation_id, normalized_args)
+                except ConfirmationError as exc:
+                    message = f"[ERROR] La confirmación expiró o ya no es válida: {exc}."
+                    self.cancel_operation(operation_id, reason="confirmation_grant_invalid")
+                    return ToolExecutionResult(
+                        tool=normalized_name, server=server_name, output=message, is_error=True
+                    )
             self._operation_journal.transition(operation_id, OperationState.READY)
             operation_ref = operation_id
         else:
-            operation = self._operation_journal.create(server=server_name, tool=spec.original_name, arguments=safe_arguments)
+            operation = self._operation_journal.create(
+                server=server_name,
+                tool=spec.original_name,
+                arguments=normalized_args,
+                stored_arguments=safe_arguments,
+            )
             operation_ref = operation.operation_id
-            self._audit.record("operation_created", operation_id=operation_ref,
-                               details={"server": server_name, "tool": spec.original_name, "arguments": safe_arguments})
+            self._audit.record(
+                "operation_created",
+                operation_id=operation_ref,
+                details={
+                    "server": server_name,
+                    "tool": spec.original_name,
+                    "arguments": safe_arguments,
+                },
+            )
             self._operation_journal.transition(operation_ref, OperationState.AUTHORIZED)
             self._operation_journal.transition(operation_ref, OperationState.READY)
         self._operation_journal.transition(operation_ref, OperationState.RUNNING)
         self._audit.record("operation_started", operation_id=operation_ref)
-        dispatch_arguments = dict(arguments)
+        dispatch_arguments = dict(normalized_args)
         properties = (spec.parameters_schema or {}).get("properties", {})
         if (confirmed or cleanup) and "confirmed" in properties:
             dispatch_arguments["confirmed"] = True
@@ -1066,6 +1148,21 @@ class ToolRegistry:
             )
 
         except Exception as exc:  # noqa: BLE001
+            # Evict dead stdio connections on transport failures so subsequent calls reconnect cleanly.
+            if isinstance(
+                exc, (BrokenPipeError, EOFError, ConnectionResetError)
+            ) or type(exc).__name__ in {
+                "ClosedResourceError",
+                "BrokenResourceError",
+                "ClosedMemoryObjectSendStream",
+                "EndOfStream",
+            }:
+                dead = self._connections.pop(server_name, None)
+                if dead is not None:
+                    try:
+                        await dead.stack.aclose()
+                    except Exception:  # noqa: BLE001
+                        pass
             out = self._enrich_error(
                 server_name,
                 f"[ERROR] Tool '{normalized_name}' failed: {exc}",
@@ -1105,7 +1202,18 @@ class ToolRegistry:
 class ToolRegistryView:
     def __init__(self, registry: ToolRegistry, names: set[str], *, include_discovery: bool = True) -> None:
         self._registry, self._names, self._include_discovery = registry, frozenset(names), include_discovery
+
+    @property
+    def exposed_names(self) -> frozenset[str]:
+        if self._include_discovery:
+            return self._names | {"discover_tools"}
+        return self._names
+
+    def contains(self, name: str) -> bool:
+        return normalize_tool_name(name) in self.exposed_names
+
     def to_google_tools(self) -> list[types.Tool]:
         return self._registry.to_google_tools(names=set(self._names), include_discovery=self._include_discovery)
+
     def to_openai_tools(self, *, compact: bool = True) -> list[dict[str, Any]]:
         return self._registry.to_openai_tools(compact=compact, names=set(self._names), include_discovery=self._include_discovery)

@@ -240,6 +240,89 @@
             "additionalProperties": false
           },
           "destructive_hint": true
+        },
+        {
+          "name": "list_projects",
+          "description": "List all projects and project folders in 03 Projects/.",
+          "input_schema": {
+            "properties": {},
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": false
+        },
+        {
+          "name": "list_study_records",
+          "description": "List study records in 04 Estudios/ and active sessions with optional filters.",
+          "input_schema": {
+            "properties": {
+              "subject": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "period": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "study": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "limit": {
+                "default": 50,
+                "type": "integer"
+              }
+            },
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": false
+        },
+        {
+          "name": "create_inbox_report",
+          "description": "Create a structured Markdown report in 01 Inbox/ without overwriting.",
+          "input_schema": {
+            "properties": {
+              "title": {
+                "type": "string"
+              },
+              "content": {
+                "type": "string"
+              },
+              "report_type": {
+                "default": "report",
+                "type": "string"
+              }
+            },
+            "required": [
+              "title",
+              "content"
+            ],
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": false
         }
       ]
     },
@@ -412,13 +495,15 @@
         },
         {
           "name": "move_file",
-          "description": "Move or rename a file/folder (end dst with '/' for a folder). Requires confirmation.",
+          "description": "Move or rename a file/folder (args: src, dst). Requires confirmation.",
           "input_schema": {
             "properties": {
               "src": {
+                "description": "Source file or folder path",
                 "type": "string"
               },
               "dst": {
+                "description": "Destination path; end with '/' for a folder",
                 "type": "string"
               }
             },
@@ -528,6 +613,165 @@
         {
           "name": "undo_organize",
           "description": "Undo the last applied organize plan.",
+          "input_schema": {
+            "properties": {
+              "plan_id": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              }
+            },
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": true
+        },
+        {
+          "name": "window_control",
+          "description": "Manage desktop windows (list, focus, minimize, maximize, close).",
+          "input_schema": {
+            "properties": {
+              "action": {
+                "type": "string"
+              },
+              "target": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "confirmed": {
+                "default": false,
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "action"
+            ],
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": false
+        },
+        {
+          "name": "propose_academic_migration",
+          "description": "Inventory Documentos/Descargas, classify academic files for VitaOS without moving.",
+          "input_schema": {
+            "properties": {
+              "sources": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "vitaos_path": {
+                "default": "~/Documentos/VitaOS",
+                "type": "string"
+              },
+              "recursive": {
+                "default": true,
+                "type": "boolean"
+              },
+              "cursor": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              }
+            },
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": false
+        },
+        {
+          "name": "update_academic_migration",
+          "description": "Update destinations or skip items in a staged academic plan, keeping others intact.",
+          "input_schema": {
+            "properties": {
+              "plan_id": {
+                "type": "string"
+              },
+              "updates": {
+                "items": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "plan_id",
+              "updates"
+            ],
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": false
+        },
+        {
+          "name": "apply_academic_migration",
+          "description": "Execute verified academic file moves to VitaOS and create an Inbox Markdown report.",
+          "input_schema": {
+            "properties": {
+              "plan_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "plan_id"
+            ],
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": true
+        },
+        {
+          "name": "discard_academic_migration",
+          "description": "Discard a staged academic migration plan without moving any files.",
+          "input_schema": {
+            "properties": {
+              "plan_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "plan_id"
+            ],
+            "type": "object",
+            "additionalProperties": false
+          },
+          "destructive_hint": false
+        },
+        {
+          "name": "undo_academic_migration",
+          "description": "Undo the last applied academic migration plan.",
           "input_schema": {
             "properties": {
               "plan_id": {

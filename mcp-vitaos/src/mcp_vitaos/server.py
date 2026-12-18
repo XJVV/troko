@@ -9,19 +9,22 @@ from pydantic import BaseModel
 
 from mcp_vitaos.config import get_settings
 from mcp_vitaos.models.common import ObsidianAPIError, VitaOSToolError
-from mcp_vitaos.models.inbox import InboxCaptureInput
+from mcp_vitaos.models.inbox import InboxCaptureInput, InboxReportInput
 from mcp_vitaos.models.projects import ProjectStatusInput
 from mcp_vitaos.models.search import SearchInput
 from mcp_vitaos.models.study import (
     ConfirmStudyRecordInput,
     DiscardStudyRecordInput,
     StudyRecordInput,
+    StudyRecordsListInput,
     StudySessionInput,
 )
 from mcp_vitaos.models.vault import ReadNoteInput, VaultListInput
 from mcp_vitaos.obsidian_client import ObsidianClient
 from mcp_vitaos.tools.inbox import capture_inbox as domain_capture_inbox
+from mcp_vitaos.tools.inbox import create_inbox_report as domain_create_inbox_report
 from mcp_vitaos.tools.projects import get_project_status as domain_get_project_status
+from mcp_vitaos.tools.projects import list_projects as domain_list_projects
 from mcp_vitaos.tools.search import search_knowledge as domain_search_knowledge
 from mcp_vitaos.tools.study import (
     _authorized_records_dir,
@@ -32,6 +35,9 @@ from mcp_vitaos.tools.study import (
 )
 from mcp_vitaos.tools.study import (
     discard_study_record as domain_discard_study_record,
+)
+from mcp_vitaos.tools.study import (
+    list_study_records as domain_list_study_records,
 )
 from mcp_vitaos.tools.study import (
     save_study_record as domain_save_study_record,
@@ -234,6 +240,38 @@ async def discard_study_record(staging_path: str) -> str:
     settings = get_settings()
     inp = DiscardStudyRecordInput(staging_path=staging_path)
     return await _run_tool(lambda: domain_discard_study_record(inp, settings))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def list_projects() -> str:
+    """List all projects and project folders in 03 Projects/."""
+    client = get_client()
+    return await _run_tool(lambda: domain_list_projects(client))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def list_study_records(
+    subject: str | None = None,
+    period: str | None = None,
+    study: str | None = None,
+    limit: int = 50,
+) -> str:
+    """List study records in 04 Estudios/ and active sessions with optional filters."""
+    client = get_client()
+    inp = StudyRecordsListInput(subject=subject, period=period, study=study, limit=limit)
+    return await _run_tool(lambda: domain_list_study_records(inp, client))
+
+
+@mcp.tool()
+async def create_inbox_report(
+    title: str,
+    content: str,
+    report_type: str = "report",
+) -> str:
+    """Create a structured Markdown report in 01 Inbox/ without overwriting."""
+    client = get_client()
+    inp = InboxReportInput(title=title, content=content, report_type=report_type)
+    return await _run_tool(lambda: domain_create_inbox_report(inp, client))
 
 
 if __name__ == "__main__":

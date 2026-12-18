@@ -308,7 +308,10 @@ class TestStudyRecordFrontmatterValidation:
         client, respx_mock = mock_client
         records = _records_dir(sample_settings)
         staged = records / "invalid-record.md"
-        staged.write_text(f"---\n{frontmatter}\n---\n# Not a valid study record\n", encoding="utf-8")
+        staged.write_text(
+            f"---\n{frontmatter}\n---\n# Not a valid study record\n",
+            encoding="utf-8",
+        )
         put_route = respx_mock.put(url__regex=r".*").mock(return_value=httpx.Response(204))
 
         with pytest.raises(ValueError, match="Invalid study record"):

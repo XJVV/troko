@@ -6,10 +6,12 @@ import logging
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Annotated, Any
 
 from fastmcp import FastMCP
+from pydantic import Field
 
+from mcp_pc_control.academic import AcademicOrganizer
 from mcp_pc_control.config import (
     AppSpec,
     ConfigError,
@@ -29,6 +31,7 @@ from mcp_pc_control.organize import Organizer
 from mcp_pc_control.policy import PathPolicy
 from mcp_pc_control.system import system_control as domain_system_control
 from mcp_pc_control.targets import open_target as domain_open_target
+from mcp_pc_control.windows import window_control as domain_window_control
 
 logger = logging.getLogger("mcp_pc_control")
 
@@ -45,6 +48,15 @@ class Runtime:
     apps: dict[str, AppSpec]
     targets: TargetsPolicy
     system: SystemPolicy
+    academic: AcademicOrganizer | None = None
+
+    def __post_init__(self) -> None:
+        if self.academic is None:
+            self.academic = AcademicOrganizer(
+                self.policy,
+                self.organizer.staging_dir,
+                self.organizer.history_dir,
+            )
 
 
 _runtime: Runtime | None = None
@@ -61,6 +73,7 @@ def get_runtime() -> Runtime:
         _runtime = Runtime(
             policy=policy,
             organizer=Organizer(policy, settings.pc_staging_dir, settings.pc_history_dir),
+            academic=AcademicOrganizer(policy, settings.pc_staging_dir, settings.pc_history_dir),
             files=FileActions(policy, settings.pc_history_dir, trash_dir),
             apps=config.apps,
             targets=config.targets,
@@ -144,8 +157,11 @@ async def create_directory(path: str) -> str:
 
 
 @mcp.tool(annotations=DESTRUCTIVE)
-async def move_file(src: str, dst: str) -> str:
-    """Move or rename a file/folder (end dst with '/' for a folder). Requires confirmation."""
+async def move_file(
+    src: Annotated[str, Field(description="Source file or folder path")],
+    dst: Annotated[str, Field(description="Destination path; end with '/' for a folder")],
+) -> str:
+    """Move or rename a file/folder (args: src, dst). Requires confirmation."""
     return await _respond(lambda rt: rt.files.move(src, dst))
 
 
@@ -190,6 +206,58 @@ async def discard_organize(plan_id: str) -> str:
 async def undo_organize(plan_id: str | None = None) -> str:
     """Undo the last applied organize plan."""
     return await _respond(lambda rt: rt.organizer.undo(plan_id))
+
+
+@mcp.tool()
+async def window_control(
+    action: str, target: str | None = None, confirmed: bool = False
+) -> str:
+    """Manage desktop windows (list, focus, minimize, maximize, close)."""
+    return await _respond(
+        lambda rt: domain_window_control(action, target, confirmed=confirmed)
+    )
+
+
+@mcp.tool()
+async def propose_academic_migration(
+    sources: list[str] | None = None,
+    vitaos_path: str = "~/Documentos/VitaOS",
+    recursive: bool = True,
+    cursor: str | None = None,
+) -> str:
+    """Inventory Documentos/Descargas, classify academic files for VitaOS without moving."""
+    return await _respond(
+        lambda rt: rt.academic.propose(
+            sources, vitaos_path=vitaos_path, recursive=recursive, cursor=cursor
+        )
+    )
+
+
+@mcp.tool()
+async def update_academic_migration(
+    plan_id: str,
+    updates: list[dict[str, str]],
+) -> str:
+    """Update destinations or skip items in a staged academic plan, keeping others intact."""
+    return await _respond(lambda rt: rt.academic.update(plan_id, updates))
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+async def apply_academic_migration(plan_id: str) -> str:
+    """Execute verified academic file moves to VitaOS and create an Inbox Markdown report."""
+    return await _respond(lambda rt: rt.academic.apply(plan_id))
+
+
+@mcp.tool()
+async def discard_academic_migration(plan_id: str) -> str:
+    """Discard a staged academic migration plan without moving any files."""
+    return await _respond(lambda rt: rt.academic.discard(plan_id))
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+async def undo_academic_migration(plan_id: str | None = None) -> str:
+    """Undo the last applied academic migration plan."""
+    return await _respond(lambda rt: rt.academic.undo(plan_id))
 
 
 def main() -> None:

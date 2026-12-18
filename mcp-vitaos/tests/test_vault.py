@@ -93,3 +93,35 @@ async def test_read_note_truncates_and_blocks_traversal_and_binaries(
 
     with pytest.raises(VitaOSToolError, match="binary"):
         await read_note(ReadNoteInput(path="E.T.pdf"), client)
+
+
+@pytest.mark.asyncio
+async def test_read_note_recursive_nested_study_folder_resolution(
+    mock_client: tuple[ObsidianClient, respx.MockRouter],
+) -> None:
+    client, respx_mock = mock_client
+    respx_mock.get("/vault/Algebras.md").mock(return_value=httpx.Response(404))
+    respx_mock.get("/vault/").mock(
+        return_value=httpx.Response(200, json={"files": ["00 System/", "04 Estudios/"]})
+    )
+    for folder in ("00 System", "01 Inbox", "02 Direction", "03 Projects", "05 References"):
+        respx_mock.get(f"/vault/{quote(folder, safe='/')}/").mock(
+            return_value=httpx.Response(200, json={"files": []})
+        )
+    respx_mock.get("/vault/04%20Estudios/").mock(
+        return_value=httpx.Response(200, json={"files": ["Cursos/"]})
+    )
+    respx_mock.get("/vault/04%20Estudios/Cursos/").mock(
+        return_value=httpx.Response(200, json={"files": ["Algebras.md"]})
+    )
+    for folder in ("06 Evidence", "07 Reviews", "99 Templates"):
+        respx_mock.get(f"/vault/{quote(folder, safe='/')}/").mock(
+            return_value=httpx.Response(404)
+        )
+    respx_mock.get("/vault/04%20Estudios/Cursos/Algebras.md").mock(
+        return_value=httpx.Response(200, text="# Álgebras")
+    )
+
+    res = await read_note(ReadNoteInput(path="Algebras.md"), client)
+    assert res.path == "04 Estudios/Cursos/Algebras.md"
+    assert "Álgebras" in res.content

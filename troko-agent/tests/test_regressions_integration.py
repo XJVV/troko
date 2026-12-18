@@ -36,18 +36,25 @@ class TestRegression1RealMCPDiscoveryAndMarkdownReading:
             await registry._ensure_connected("pc")
             assert set(registry._connections) == {"vitaos", "pc"}
             assert registry.failed_servers == {}
-            assert registry.server_tool_counts == {"vitaos": 10, "pc": 14}
+            assert registry.server_tool_counts == {"vitaos": 13, "pc": 20}
             assert registry.requires_confirmation("confirm_study_record")
             assert registry.requires_confirmation("discard_study_record")
+            assert registry.requires_confirmation("apply_academic_migration")
             names = set(registry.specs)
             for required in (
                 "list_vault",
                 "read_note",
+                "list_projects",
+                "list_study_records",
+                "create_inbox_report",
                 "list_dir",
                 "read_text_file",
                 "move_file",
+                "window_control",
                 "propose_organize",
                 "apply_organize",
+                "propose_academic_migration",
+                "apply_academic_migration",
                 "open_target",
             ):
                 assert required in names
@@ -57,7 +64,11 @@ class TestRegression1RealMCPDiscoveryAndMarkdownReading:
             openai_tools = registry.to_openai_tools(compact=True)
             openai_names = {t["function"]["name"] for t in openai_tools}
             assert google_names == openai_names == names
-            assert len(json.dumps(openai_tools, ensure_ascii=False)) < 7500
+            assert len(json.dumps(openai_tools, ensure_ascii=False)) < 10500
+            dynamic_view = registry.tool_view(
+                {"list_dir", "find_files", "read_text_file", "propose_academic_migration"}
+            )
+            assert len(json.dumps(dynamic_view.to_openai_tools(compact=True), ensure_ascii=False)) < 3500
         finally:
             await registry.close()
 

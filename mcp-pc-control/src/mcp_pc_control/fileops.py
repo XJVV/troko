@@ -29,6 +29,41 @@ _PROTECTED = (
     "Por seguridad no muevo ni borro raíces ni carpetas de primer nivel "
     "(por ejemplo ~/Documentos); hazlo desde el explorador de archivos."
 )
+_SRC_ALIASES = ("src", "source", "source_path")
+_DST_ALIASES = ("dst", "destination", "destination_path")
+
+
+def normalize_move_arguments(arguments: dict[str, Any]) -> dict[str, str]:
+    """Centralized adapter mapping legacy move_file arg names to canonical (src, dst)."""
+    if not isinstance(arguments, dict):
+        raise PlanError("Los argumentos de move_file deben ser un objeto JSON.")
+    allowed = set(_SRC_ALIASES) | set(_DST_ALIASES)
+    unknown = sorted(k for k in arguments if k not in allowed)
+    if unknown:
+        raise PlanError(
+            f"Argumentos no reconocidos para move_file: {', '.join(unknown)}. Usa 'src' y 'dst'."
+        )
+
+    def _pick(aliases: tuple[str, ...], canonical: str) -> str:
+        found: list[tuple[str, str]] = []
+        for key in aliases:
+            if key in arguments and arguments[key] is not None:
+                val = arguments[key]
+                if not isinstance(val, str) or not val.strip():
+                    raise PlanError(f"El argumento '{key}' debe ser una ruta de texto no vacía.")
+                found.append((key, val.strip()))
+        if not found:
+            raise PlanError(f"Falta el argumento requerido '{canonical}' para move_file.")
+        distinct = {val for _, val in found}
+        if len(distinct) > 1:
+            names = ", ".join(k for k, _ in found)
+            raise PlanError(f"Argumentos contradictorios para '{canonical}': {names}.")
+        return found[0][1]
+
+    return {
+        "src": _pick(_SRC_ALIASES, "src"),
+        "dst": _pick(_DST_ALIASES, "dst"),
+    }
 
 
 class FileActions:
@@ -136,6 +171,11 @@ class FileActions:
         }
 
     # ── move ────────────────────────────────────────────────────────────
+
+    def move_from_payload(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Validate & normalize move_file arguments through the canonical adapter."""
+        canonical = normalize_move_arguments(arguments)
+        return self.move(canonical["src"], canonical["dst"])
 
     def move(self, src_raw: str, dst_raw: str) -> dict[str, Any]:
         """Move a file/folder to a new place or name. *dst_raw* may be an existing folder."""

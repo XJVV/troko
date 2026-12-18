@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from mcp_pc_control.errors import PlanError, PolicyError
-from mcp_pc_control.fileops import FileActions
+from mcp_pc_control.fileops import FileActions, normalize_move_arguments
 from mcp_pc_control.policy import PathPolicy
 
 Touch = Callable[..., Path]
@@ -441,3 +441,34 @@ class TestIdempotencyAndRecovery:
         assert not (home / "Documentos/informe.txt").exists()
         with pytest.raises(PlanError, match="ya se deshizo"):
             restarted.undo(moved["action_id"])
+
+
+class TestMoveContractAdapter:
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"src": "~/Descargas/a.txt", "dst": "~/Documentos/a.txt"},
+            {"source": "~/Descargas/a.txt", "destination": "~/Documentos/a.txt"},
+            {"source_path": "~/Descargas/a.txt", "destination_path": "~/Documentos/a.txt"},
+        ],
+    )
+    def test_move_from_payload_accepts_canonical_and_legacy_contracts(
+        self,
+        actions: FileActions,
+        home: Path,
+        touch: Touch,
+        payload: dict[str, str],
+    ) -> None:
+        touch(home / "Descargas" / "a.txt", "hola")
+        normalized = normalize_move_arguments(payload)
+        assert normalized == {"src": "~/Descargas/a.txt", "dst": "~/Documentos/a.txt"}
+
+        result = actions.move_from_payload(payload)
+        assert result["moved"] == "~/Descargas/a.txt → ~/Documentos/a.txt"
+        assert (home / "Documentos" / "a.txt").read_text() == "hola"
+
+    def test_move_adapter_rejects_conflicting_or_unknown_arguments(self) -> None:
+        with pytest.raises(PlanError, match="contradictorios"):
+            normalize_move_arguments({"src": "~/a", "source": "~/b", "dst": "~/c"})
+        with pytest.raises(PlanError, match="no reconocidos"):
+            normalize_move_arguments({"src": "~/a", "dst": "~/b", "extra": "x"})

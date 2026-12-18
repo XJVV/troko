@@ -7,7 +7,7 @@ import respx
 from mcp_vitaos.models.common import ObsidianAPIError
 from mcp_vitaos.models.projects import ProjectNotFound, ProjectStatusInput
 from mcp_vitaos.obsidian_client import ObsidianClient
-from mcp_vitaos.tools.projects import get_project_status
+from mcp_vitaos.tools.projects import get_project_status, list_projects
 
 
 @pytest.mark.asyncio
@@ -88,3 +88,31 @@ async def test_get_project_status_other_errors_still_raise(
         await get_project_status(ProjectStatusInput(project_name="Huerto"), client)
 
     assert exc_info.value.status_code == 500
+
+
+@pytest.mark.asyncio
+async def test_list_projects_returns_notes_and_folders(
+    mock_client: tuple[ObsidianClient, respx.MockRouter],
+) -> None:
+    client, respx_mock = mock_client
+    respx_mock.get("/vault/03%20Projects/").mock(
+        return_value=httpx.Response(
+            200,
+            json={"files": ["Project - Troko.md", "12 IoT Developer/", ".hidden.md"]},
+        )
+    )
+    quoted_note = quote("03 Projects/Project - Troko.md", safe="/")
+    respx_mock.get(f"/vault/{quoted_note}").mock(
+        return_value=httpx.Response(
+            200,
+            text="---\ntype: project\nstatus: active\npriority: high\n---\n# Troko\n",
+        )
+    )
+
+    result = await list_projects(client)
+    assert result.count == 2
+    by_name = {p.name: p for p in result.projects}
+    assert by_name["Troko"].kind == "note"
+    assert by_name["Troko"].status == "active"
+    assert by_name["Troko"].priority == "high"
+    assert by_name["12 IoT Developer"].kind == "folder"

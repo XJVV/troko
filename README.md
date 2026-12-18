@@ -8,7 +8,7 @@ Troko is a local-first Spanish voice assistant composed of five Python packages:
 - **mcp-browser**: isolated Playwright browser MCP with URL/SSRF checks, extraction, interaction and bounded downloads.
 - **mcp-integrations**: official Google Calendar API and WhatsApp Business Cloud API integrations, plus a separate signed webhook receiver.
 
-The Agent launches MCP servers over stdio. GUI and hardware clients connect through its WebSocket gateway. Browser and Integrations are defined but disabled in `troko-agent/servers.json` until their environments and provider credentials are configured.
+The Agent launches MCP servers over stdio and coordinates a centralized `CapabilityRegistry` (single source of truth for per-request tool exposure, dynamic discovery and centralized argument contracts). Desktop GUI and ESP32-S3 hardware software clients connect through its WebSocket gateway (`troko_agent/clients/`). Browser and Integrations are defined but disabled in `troko-agent/servers.json` until their environments and provider credentials are configured. Physical hardware is excluded from this repository.
 
 ## Requirements
 
@@ -45,8 +45,12 @@ Then review the catalog diff and confirm every new tool has explicit metadata an
 ```bash
 cd troko-agent
 .venv/bin/troko --text
-# Gateway mode:
+# Gateway WebSocket headless:
 .venv/bin/troko --serve
+# Gateway + GUI web local (127.0.0.1) + consola o simulador ESP32-S3:
+.venv/bin/troko --serve --gui
+.venv/bin/troko --serve --gui --hardware-sim
+.venv/bin/troko --text --gui
 ```
 
 The gateway defaults to 127.0.0.1:8765 and requires separate GUI/hardware tokens (at least 32 characters). Loopback can use ws://. **Any non-loopback bind requires TLS**: set WS_TLS_CERTFILE and WS_TLS_KEYFILE to a PEM certificate and matching private key for wss://. Alternatively, bind only to 127.0.0.1 and terminate TLS at a trusted reverse proxy. Never expose plaintext WebSocket to an untrusted network.

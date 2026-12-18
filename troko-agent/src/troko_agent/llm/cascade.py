@@ -49,7 +49,9 @@ _RECOVERABLE_TOOL_ERROR_MARKERS = (
     "failed to call a function",
     "tool call validation failed",
     "failed_generation",
+    "not in request.tools",
 )
+_MISSING_TOOL_RE = re.compile(r"attempted to call tool '([^']+)' which was not in request\.tools", re.I)
 
 
 def parse_retry_delay(message: str) -> float | None:
@@ -86,16 +88,27 @@ class ProviderCallError(Exception):
         *,
         retry_after: float | None = None,
         error_code: str | None = None,
+        is_contract_error: bool = False,
+        missing_tool: str | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.message = message
         self.retry_after = retry_after
         self.error_code = error_code
+        self.is_contract_error = is_contract_error
+        self.missing_tool = missing_tool
+
+
+def _extract_missing_tool_name(message: str) -> str | None:
+    match = _MISSING_TOOL_RE.search(message or "")
+    return match.group(1) if match else None
 
 
 def _is_recoverable_tool_call_error(exc: ProviderCallError) -> bool:
     """True for transient malformed-tool-call 400s that should rotate without cooldown."""
+    if exc.is_contract_error:
+        return True
     if exc.error_code and exc.error_code.casefold() in _RECOVERABLE_TOOL_ERROR_CODES:
         return True
     lower = exc.message.casefold()
@@ -314,9 +327,13 @@ class LLMCascade:
         *,
         tools: ToolRegistry | list[types.Tool] | None = None,
         allow_tools: bool = True,
+        extra_system_context: str | None = None,
     ) -> ModelReply:
         """Route a turn across available candidates with retries & TPM protection."""
         windowed = history.windowed(self._settings.max_history_messages)
+        summary_prefix = history.summarized_prefix(self._settings.max_history_messages)
+        extra_parts = [p for p in (summary_prefix, extra_system_context) if p]
+        extra_ctx = "\n\n".join(extra_parts) if extra_parts else None
         last_error: ProviderCallError | None = None
 
         available = [c for c in self._cascade if not self._in_cooldown(c.key)]
@@ -324,7 +341,10 @@ class LLMCascade:
             has_fallback = idx < (len(available) - 1)
             if candidate.provider == "groq":
                 est_tokens = self._estimate_groq_request_tokens(
-                    windowed, candidate.model, tools=tools if allow_tools else None
+                    windowed,
+                    candidate.model,
+                    tools=tools if allow_tools else None,
+                    extra_system_context=extra_ctx,
                 )
                 if has_fallback and self._would_exceed_groq_tpm(candidate, est_tokens):
                     logger.warning(
@@ -337,7 +357,10 @@ class LLMCascade:
 
             try:
                 reply = await self._call_with_retries(
-                    candidate, windowed, tools=tools if allow_tools else None
+                    candidate,
+                    windowed,
+                    tools=tools if allow_tools else None,
+                    extra_system_context=extra_ctx,
                 )
             except ProviderCallError as exc:
                 last_error = exc
@@ -367,6 +390,7 @@ class LLMCascade:
         windowed: list[Any],
         *,
         tools: ToolRegistry | list[types.Tool] | None,
+        extra_system_context: str | None = None,
     ) -> ModelReply:
         max_attempts = max(1, self._settings.gemini_attempts)
         attempt = 0
@@ -376,8 +400,18 @@ class LLMCascade:
             attempt += 1
             try:
                 if candidate.provider == "google":
-                    return await self._call_google(candidate.model, windowed, tools=tools)
-                return await self._call_groq(candidate.model, windowed, tools=tools)
+                    return await self._call_google(
+                        candidate.model,
+                        windowed,
+                        tools=tools,
+                        extra_system_context=extra_system_context,
+                    )
+                return await self._call_groq(
+                    candidate.model,
+                    windowed,
+                    tools=tools,
+                    extra_system_context=extra_system_context,
+                )
             except ProviderCallError as exc:
                 if exc.status_code in self._TRANSIENT_CODES and attempt < max_attempts:
                     delay = self._BACKOFF_BASE_SECONDS * 2 ** (attempt - 1)
@@ -409,11 +443,16 @@ class LLMCascade:
 
     # ── provider adapters ───────────────────────────────────────────────
 
-    def _system_prompt_for(self, candidate_key: str) -> str:
-        return (
+    def _system_prompt_for(
+        self, candidate_key: str, *, extra_system_context: str | None = None
+    ) -> str:
+        base = (
             f"{self._settings.system_prompt}\n\n"
             f"Modelo LLM activo en este turno: {candidate_key}."
         )
+        if extra_system_context:
+            return f"{base}\n\n{extra_system_context}"
+        return base
 
     def _resolve_google_tools(
         self, tools: ToolRegistry | list[types.Tool] | None
@@ -440,8 +479,12 @@ class LLMCascade:
         model: str,
         *,
         tools: ToolRegistry | list[types.Tool] | None,
+        extra_system_context: str | None = None,
     ) -> int:
-        system = self._system_prompt_for(f"groq:{model}") + _GROQ_VOICE_GUARDRAIL
+        system = (
+            self._system_prompt_for(f"groq:{model}", extra_system_context=extra_system_context)
+            + _GROQ_VOICE_GUARDRAIL
+        )
         msgs = to_groq_messages(windowed, system)
         oai_tools = self._resolve_openai_tools(tools)
         return _estimate_tokens_for_json(msgs) + (
@@ -454,6 +497,7 @@ class LLMCascade:
         windowed: list[Any],
         *,
         tools: ToolRegistry | list[types.Tool] | None,
+        extra_system_context: str | None = None,
     ) -> ModelReply:
         if self._client is None:
             raise ProviderCallError(401, "Cliente de Google AI Studio no inicializado.")
@@ -461,10 +505,13 @@ class LLMCascade:
         google_tools = self._resolve_google_tools(tools)
         contents = to_google_contents(windowed, model)
         t0 = self._clock()
+        outer_timeout = max(2.0, (self._settings.gemini_timeout / 1000.0) + 5.0)
 
         async def _invoke(*, include_thinking: bool) -> Any:
             config_kwargs: dict[str, Any] = {
-                "system_instruction": self._system_prompt_for(f"google:{model}"),
+                "system_instruction": self._system_prompt_for(
+                    f"google:{model}", extra_system_context=extra_system_context
+                ),
                 "tools": google_tools,
             }
             if include_thinking and model.startswith("gemini-"):
@@ -472,11 +519,14 @@ class LLMCascade:
                     thinking_budget=self._settings.gemini_thinking_budget,
                 )
             config = types.GenerateContentConfig(**config_kwargs)
-            return await asyncio.to_thread(
-                self._client.models.generate_content,  # type: ignore[union-attr]
-                model=model,
-                contents=contents,
-                config=config,
+            return await asyncio.wait_for(
+                asyncio.to_thread(
+                    self._client.models.generate_content,  # type: ignore[union-attr]
+                    model=model,
+                    contents=contents,
+                    config=config,
+                ),
+                timeout=outer_timeout,
             )
 
         try:
@@ -542,6 +592,14 @@ class LLMCascade:
                 latency_ms=latency_ms,
                 total_tokens=total_tokens,
             )
+        finish_reason = str(getattr(candidates[0], "finish_reason", "") or "")
+        if "MALFORMED_FUNCTION_CALL" in finish_reason.upper():
+            raise ProviderCallError(
+                400,
+                f"Llamada a herramienta malformada en {model} ({finish_reason})",
+                error_code="tool_use_failed",
+                is_contract_error=True,
+            )
         return ModelReply(
             text="".join(texts) or None,
             latency_ms=latency_ms,
@@ -554,11 +612,15 @@ class LLMCascade:
         windowed: list[Any],
         *,
         tools: ToolRegistry | list[types.Tool] | None,
+        extra_system_context: str | None = None,
     ) -> ModelReply:
         if self._http is None or not self._settings.groq_api_key:
             raise ProviderCallError(401, "GROQ_API_KEY no configurada.")
 
-        system = self._system_prompt_for(f"groq:{model}") + _GROQ_VOICE_GUARDRAIL
+        system = (
+            self._system_prompt_for(f"groq:{model}", extra_system_context=extra_system_context)
+            + _GROQ_VOICE_GUARDRAIL
+        )
         messages = to_groq_messages(windowed, system)
         payload: dict[str, Any] = {
             "model": model,
@@ -608,11 +670,19 @@ class LLMCascade:
                     err_msg = resp.text
             except Exception:  # noqa: BLE001
                 err_msg = resp.text
+            missing_tool = _extract_missing_tool_name(err_msg)
+            is_contract = resp.status_code == 400 and (
+                bool(missing_tool)
+                or (err_code is not None and err_code.casefold() in _RECOVERABLE_TOOL_ERROR_CODES)
+                or any(m in err_msg.casefold() for m in _RECOVERABLE_TOOL_ERROR_MARKERS)
+            )
             raise ProviderCallError(
                 resp.status_code,
                 err_msg,
                 retry_after=retry_after,
                 error_code=err_code,
+                is_contract_error=is_contract,
+                missing_tool=missing_tool,
             )
 
         try:
@@ -633,17 +703,44 @@ class LLMCascade:
             parsed_calls: list[ToolCallPart] = []
             for tc in raw_tool_calls:
                 fn = tc.get("function") or {}
-                raw_args = fn.get("arguments") or "{}"
-                try:
-                    args_dict = (
-                        json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                fn_name = str(fn.get("name", ""))
+                raw_args = fn.get("arguments")
+                if raw_args is None or raw_args == "":
+                    args_dict: dict[str, Any] = {}
+                elif isinstance(raw_args, dict):
+                    args_dict = dict(raw_args)
+                elif isinstance(raw_args, str):
+                    try:
+                        decoded = json.loads(raw_args)
+                    except json.JSONDecodeError as exc:
+                        raise ProviderCallError(
+                            400,
+                            f"Argumentos JSON inválidos para la herramienta '{fn_name}': {exc}",
+                            error_code="tool_use_failed",
+                            is_contract_error=True,
+                            missing_tool=fn_name or None,
+                        ) from exc
+                    if not isinstance(decoded, dict):
+                        raise ProviderCallError(
+                            400,
+                            f"Los argumentos de '{fn_name}' deben ser un objeto JSON.",
+                            error_code="tool_use_failed",
+                            is_contract_error=True,
+                            missing_tool=fn_name or None,
+                        )
+                    args_dict = decoded
+                else:
+                    raise ProviderCallError(
+                        400,
+                        f"Tipo de argumentos no válido para '{fn_name}'.",
+                        error_code="tool_use_failed",
+                        is_contract_error=True,
+                        missing_tool=fn_name or None,
                     )
-                except json.JSONDecodeError:
-                    args_dict = {}
                 parsed_calls.append(
                     ToolCallPart(
                         id=tc.get("id") or f"call_{uuid.uuid4().hex[:8]}",
-                        name=fn.get("name", ""),
+                        name=fn_name,
                         arguments=args_dict,
                     )
                 )

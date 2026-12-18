@@ -4,8 +4,10 @@ Status: **SQLite conversation history, operation journal, and redacted audit eve
 
 ## Current behavior
 
-- Canonical conversation history is stored locally in SQLite and restored during `TrokoAgent.initialize()`.
+- Canonical conversation history is stored locally in SQLite and restored during `TrokoAgent.initialize()`. Long conversations compact oldest messages into `CanonicalHistory.summarized_prefix` before provider dispatch.
 - The database defaults to `$XDG_STATE_HOME/troko/agent.sqlite3`, falling back to `~/.local/state/troko/agent.sqlite3`.
+- Interrupted turns (`asyncio.CancelledError`), LLM contract errors (`tool_use_failed` / `MALFORMED_FUNCTION_CALL`), and dead MCP stdio transports are isolated cleanly: turns roll back, contract errors trigger bounded in-turn recovery without penalizing provider cooldowns, and dead stdio client sessions are evicted and reconnected on demand.
+- Academic migrations (`propose_academic_migration` / `update_academic_migration` / `apply_academic_migration` / `undo_academic_migration`) use `MAX_SCAN_FILES = 2000` cursor pagination with explicit incomplete-inventory signaling, per-move durable state persistence (`pending` -> `moving` -> `moved`/`failed`/`uncertain`) with disk reconciliation and safe resume (`recover`/`apply`) to prevent duplicate moves, post-move SHA-256 verification, verified Inbox Markdown reports, and partial-restoration-safe `undo()` that only sets `undone_at` once zero moved/uncertain items remain unresolved.
 - SQLite uses WAL, foreign keys, a bounded busy timeout, `synchronous=FULL`, schema versioning for conversation history, and transactional history replacement.
 - Newly created state directories use owner-only permissions (0700); the database and process lock files use 0600.
 - An exclusive OS file lock prevents two Troko processes from writing stale history snapshots to the same database.

@@ -122,6 +122,18 @@ class BargeInEvent(BaseEvent):
     reason: Literal["voice_detected", "button_press"]
 
 
+class ErrorEvent(BaseEvent):
+    type: Literal["error"] = "error"
+    code: str
+    message: str
+    recoverable: bool = True
+
+
+class HistorySnapshotEvent(BaseEvent):
+    type: Literal["history_snapshot"] = "history_snapshot"
+    messages: list[dict[str, str]] = []
+
+
 TrokoEvent = Union[
     StateChangeEvent,
     TranscriptEvent,
@@ -130,6 +142,8 @@ TrokoEvent = Union[
     ConfirmationRequestEvent,
     ConfirmationResponseEvent,
     BargeInEvent,
+    ErrorEvent,
+    HistorySnapshotEvent,
 ]
 
 EventHandler = Callable[[Any], Union[None, Awaitable[None]]]
